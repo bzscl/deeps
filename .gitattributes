@@ -1,0 +1,17 @@
+# Normalize source and documentation text files across platforms.
+* text=auto
+
+# Keep generated documents and media byte-for-byte intact.
+*.pdf binary
+*.doc binary
+*.docx binary
+*.xls binary
+*.xlsx binary
+*.ppt binary
+*.pptx binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
