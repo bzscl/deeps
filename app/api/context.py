@@ -19,6 +19,13 @@ _thread_id_ctx: ContextVar[Optional[str]] = ContextVar(
     default=None,
 )
 
+# conversation/thread 标识消息推送目标，run_id 标识数据库中的某一次具体执行。
+# 两者分开后，同一对话的多轮 Run 可以共享 WebSocket，同时独立保存事件。
+_run_id_ctx: ContextVar[Optional[str]] = ContextVar(
+    "run_id",
+    default=None,
+)
+
 
 def set_session_context(path: str) -> Token[Optional[str]]:
     """
@@ -59,9 +66,20 @@ def get_thread_context() -> Optional[str]:
     return _thread_id_ctx.get()
 
 
+def set_run_context(run_id: str) -> Token[Optional[str]]:
+    """设置当前 Agent 执行对应的持久化 Run ID，供 monitor 关联事件。"""
+    return _run_id_ctx.set(run_id)
+
+
+def get_run_context() -> Optional[str]:
+    """获取当前 Agent 执行对应的持久化 Run ID。"""
+    return _run_id_ctx.get()
+
+
 def reset_session_context(
     session_token: Token[Optional[str]],
     thread_token: Optional[Token[Optional[str]]] = None,
+    run_token: Optional[Token[Optional[str]]] = None,
 ) -> None:
     """
     恢复请求上下文，避免本次任务信息残留到后续请求
@@ -72,3 +90,6 @@ def reset_session_context(
     _session_dir_ctx.reset(session_token)
     if thread_token is not None:
         _thread_id_ctx.reset(thread_token)
+    if run_token is not None:
+        # run_id 也必须恢复，否则后续任务的事件可能被写入上一轮 Run。
+        _run_id_ctx.reset(run_token)

@@ -10,11 +10,17 @@ import os
 from dotenv import find_dotenv, load_dotenv
 from langchain.chat_models import init_chat_model
 
+# 从项目根目录加载 .env；模型配置因此可以在不改代码的情况下切换供应商。
 # find_dotenv 会从当前目录向上查找 .env，适合脚本和 Web 服务从不同入口启动的场景
 load_dotenv(find_dotenv())
 
-# 使用 OpenAI 兼容协议接入模型；具体模型名由 .env 中的 LLM_QWEN_MAX 控制
+# DeepSeek 兼容 OpenAI 协议，所以仍然使用 model_provider="openai"。
+# 使用 OpenAI 兼容协议接入模型；模型名优先由 .env 中的 LLM_MODEL 控制。
+# 保留 LLM_QWEN_MAX 作为兼容旧配置的回退变量。
+model_name = os.getenv("LLM_MODEL") or os.getenv("LLM_QWEN_MAX") or "deepseek-v4-flash"
+
+# 其他 Agent 模块统一导入这个实例，避免每个模块重复初始化模型。
 model = init_chat_model(
-    model=os.getenv("LLM_QWEN_MAX"),
+    model=model_name,
     model_provider="openai",
 )

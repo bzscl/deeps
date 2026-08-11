@@ -12,7 +12,8 @@ from typing import Any, Optional
 
 from fastapi import WebSocket
 
-from app.api.context import get_thread_context
+from app.api.context import get_run_context, get_thread_context
+from app.core.database import db
 
 
 class ToolMonitor:
@@ -56,14 +57,29 @@ class ToolMonitor:
             "event": event_type,
             "message": message,
             "data": data or {},
-            "timestamp": datetime.datetime.now().isoformat(),
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
 
-        if self.websocket_manager:   
+        thread_id = get_thread_context()
+        run_id = get_run_context()
+        # 先持久化、再推送：即使浏览器断线，刷新页面后仍能恢复完整事件流。
+        if thread_id and run_id:
             try:
-                thread_id = get_thread_context()
-                manager_loop = self.websocket_manager.loop  
-               
+                payload["id"] = db.append_event(
+                    thread_id,
+                    run_id,
+                    event_type,
+                    message,
+                    payload["data"],
+                    payload["timestamp"],
+                )
+                payload["run_id"] = run_id
+            except Exception as exc:
+                print(f"[Monitor] Event persistence failed: {exc}")
+
+        if self.websocket_manager:
+            try:
+                manager_loop = self.websocket_manager.loop
                 if manager_loop and thread_id:
                     self._send_to_websocket(payload, thread_id, manager_loop)
             except Exception as e:
@@ -137,9 +153,9 @@ class ToolMonitor:
         """报告任务已被用户取消"""
         self._emit("task_cancelled", "任务已取消")
 
-    def report_session_dir(self, path: str) -> None:
-        """报告当前任务工作目录"""
-        self._emit("session_created", f"工作目录已创建: {path}", {"path": path})
+    def report_session_dir(self, _path: str) -> None:
+        """报告工作区已准备好，但不向客户端泄露服务器绝对路径。"""
+        self._emit("session_created", "会话工作区已就绪")
 
 
 monitor = ToolMonitor()
@@ -153,7 +169,7 @@ class ConnectionManager:
     """
 
     def __init__(self) -> None:
-        self.active_connections: dict[str, WebSocket] = {}
+        self.active_connections: dict[str, set[WebSocket]] = {}
         # WebSocket 发送必须回到创建连接的事件循环，因此启动时需要显式绑定 loop
         self.loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -166,13 +182,16 @@ class ConnectionManager:
     async def connect(self, websocket: WebSocket, thread_id: str) -> None:
         """接受 WebSocket 连接，并按 thread_id 保存"""
         await websocket.accept()
-        self.active_connections[thread_id] = websocket
+        self.active_connections.setdefault(thread_id, set()).add(websocket)
         print(f"Client connected: {thread_id}")
 
     def disconnect(self, websocket: WebSocket, thread_id: str) -> None:
         """移除已经断开的 WebSocket 连接"""
-        if self.active_connections.get(thread_id) is websocket:
-            del self.active_connections[thread_id]
+        connections = self.active_connections.get(thread_id)
+        if connections and websocket in connections:
+            connections.discard(websocket)
+            if not connections:
+                self.active_connections.pop(thread_id, None)
             print(f"Client disconnected: {thread_id}")
         else:
             print(f"Stale websocket disconnected, current connection kept: {thread_id}")
@@ -183,9 +202,16 @@ class ConnectionManager:
 
     async def send_to_thread(self, message: dict[str, Any], thread_id: str) -> None:
         """向指定 thread_id 对应的前端连接发送 JSON 消息"""
-        if thread_id in self.active_connections:
-            websocket = self.active_connections[thread_id]
-            await websocket.send_json(message)
+        # 复制集合后再遍历，发送失败时可以安全地批量清理失效连接。
+        connections = list(self.active_connections.get(thread_id, set()))
+        stale: list[WebSocket] = []
+        for websocket in connections:
+            try:
+                await websocket.send_json(message)
+            except Exception:
+                stale.append(websocket)
+        for websocket in stale:
+            self.disconnect(websocket, thread_id)
 
 
 manager = ConnectionManager()

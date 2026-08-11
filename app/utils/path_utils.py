@@ -29,8 +29,8 @@ def resolve_path(filename: str, session_dir: Optional[str] = None) -> str:
             path_str = str(path).replace("\\", "/")
             break
 
-    # updated/ 用于存放用户上传文件，应优先按项目根目录下的真实上传路径解析
-    if "updated/" in path_str:
+    # 无会话上下文的旧脚本场景仍支持 updated/；Web 运行时必须收敛到当前会话目录
+    if not session_dir and "updated/" in path_str:
         idx = path_str.find("updated/")
         relative_part = path_str[idx:]
         return str(Path(relative_part).resolve())
@@ -55,8 +55,8 @@ def resolve_path(filename: str, session_dir: Optional[str] = None) -> str:
         except Exception:
             pass
 
-        # 真实绝对路径且不在 session_dir 中时保持原样，避免误改外部资源路径
-        return str(full_path)
+        # 多用户 Web 场景禁止读写当前会话目录之外的绝对路径
+        return str(session_path / full_path.name)
 
     parts = path.parts
 
@@ -67,7 +67,10 @@ def resolve_path(filename: str, session_dir: Optional[str] = None) -> str:
     if parts and parts[0] == "output":
         return str(session_path / path.name)
 
-    return str(session_path / path)
+    candidate = (session_path / path).resolve()
+    if candidate != session_path and not candidate.is_relative_to(session_path):
+        return str(session_path / path.name)
+    return str(candidate)
 
 
 def _fix_nested_session_path(

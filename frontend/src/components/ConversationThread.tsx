@@ -20,6 +20,7 @@ import { MarkdownRenderer } from "./MarkdownRenderer";
 import type { MonitorMessage, OutputFile } from "../types";
 
 export interface ChatTurn {
+  // 一条 ChatTurn 对应数据库中的一个 Run：用户问题、助手结果及其执行事件。
   id: string;
   content: string;
   events: MonitorMessage[];
@@ -30,11 +31,13 @@ export interface ChatTurn {
 }
 
 interface ConversationThreadProps {
+  conversationId: string;
   onUseExample: (prompt: string) => void;
   turns: ChatTurn[];
 }
 
 const TASK_EXAMPLES = [
+  // 空对话时提供可直接填入输入框的示例，不会在点击时自动发送。
   {
     tool: "网络搜索工具",
     title: "联网趋势研判",
@@ -117,6 +120,7 @@ function getLastEventTime(
   events: MonitorMessage[],
   eventName?: string,
 ): number | null {
+  // 从后向前寻找可以作为运行结束点的最近事件。
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (!eventName || event.event === eventName) {
@@ -132,6 +136,7 @@ function getThinkingDuration(
   isRunning: boolean,
   now: number,
 ): string {
+  // 运行中使用当前时间持续计时；结束后固定在最终事件时间。
   const startedAt =
     (events[0] ? parseTime(events[0].timestamp) : null) ??
     parseTime(fallbackStart) ??
@@ -144,6 +149,7 @@ function getThinkingDuration(
 }
 
 function EventIcon({ event }: { event: string }) {
+  // 事件类型与图标映射保持在展示层，不影响持久化数据格式。
   if (event === "assistant_call") {
     return <BranchesOutlined aria-hidden />;
   }
@@ -179,6 +185,7 @@ function ThinkingTimeline({ events }: { events: MonitorMessage[] }) {
   const timelineRef = useRef<HTMLOListElement | null>(null);
 
   useEffect(() => {
+    // 新事件加入后自动滚到时间线底部，便于观察正在执行的步骤。
     const timelineNode = timelineRef.current;
     if (!timelineNode) {
       return;
@@ -227,7 +234,14 @@ function ThinkingTimeline({ events }: { events: MonitorMessage[] }) {
   );
 }
 
-function ArtifactShelf({ files }: { files: OutputFile[] }) {
+function ArtifactShelf({
+  conversationId,
+  files,
+}: {
+  conversationId: string;
+  files: OutputFile[];
+}) {
+  // 生成文件与当前对话绑定，下载 URL 会携带 kind 和相对路径。
   if (files.length === 0) {
     return (
       <div className="artifact-empty">
@@ -240,7 +254,7 @@ function ArtifactShelf({ files }: { files: OutputFile[] }) {
   return (
     <div className="artifact-shelf">
       {files.map((file) => (
-        <div className="artifact-card" key={file.path}>
+        <div className="artifact-card" key={`${file.kind}-${file.path}`}>
           <span className="artifact-icon">
             <FileIcon name={file.name} />
           </span>
@@ -252,7 +266,7 @@ function ArtifactShelf({ files }: { files: OutputFile[] }) {
             <Button
               aria-label={`下载 ${file.name}`}
               className="artifact-download"
-              href={getDownloadUrl(file.path)}
+              href={getDownloadUrl(conversationId, file.path, file.kind)}
               icon={<DownloadOutlined />}
               shape="circle"
             />
@@ -264,6 +278,7 @@ function ArtifactShelf({ files }: { files: OutputFile[] }) {
 }
 
 function ThinkingLoader({ durationLabel }: { durationLabel: string }) {
+  // 纯展示型加载状态，真实执行阶段以 WebSocket 事件为准。
   return (
     <div
       className="thinking-loader"
@@ -291,15 +306,19 @@ function ThinkingLoader({ durationLabel }: { durationLabel: string }) {
 }
 
 function AssistantMessage({
+  conversationId,
   events,
   files,
   isRunning,
   result,
   timestamp,
-}: Pick<ChatTurn, "events" | "files" | "isRunning" | "result" | "timestamp">) {
+}: Pick<ChatTurn, "events" | "files" | "isRunning" | "result" | "timestamp"> & {
+  conversationId: string;
+}) {
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
+    // 仅在任务运行时每秒刷新一次耗时，完成后立即停止定时器。
     if (!isRunning) {
       return;
     }
@@ -312,6 +331,7 @@ function AssistantMessage({
   }, [isRunning]);
 
   const durationLabel = getThinkingDuration(events, timestamp, isRunning, now);
+  // 取消状态从持久化事件推导，刷新页面后仍然能够正确展示。
   const isCancelled = events.some((event) => event.event === "task_cancelled");
   const syncLabel = isRunning
     ? `生成中 · 思考 ${durationLabel}`
@@ -365,7 +385,7 @@ function AssistantMessage({
             </span>
             <strong>{files.length}</strong>
           </summary>
-          <ArtifactShelf files={files} />
+          <ArtifactShelf conversationId={conversationId} files={files} />
         </details>
       </div>
     </article>
@@ -373,9 +393,11 @@ function AssistantMessage({
 }
 
 export function ConversationThread({
+  conversationId,
   onUseExample,
   turns,
 }: ConversationThreadProps) {
+  // 无历史时显示示例；有历史时严格按后端返回的 Run 顺序渲染。
   if (turns.length === 0) {
     return (
       <div className="conversation-empty">
@@ -426,6 +448,7 @@ export function ConversationThread({
             </div>
           </article>
           <AssistantMessage
+            conversationId={conversationId}
             events={turn.events}
             files={turn.files}
             isRunning={turn.isRunning}

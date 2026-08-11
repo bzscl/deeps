@@ -6,9 +6,10 @@ import {
 } from "@ant-design/icons";
 import { Button, Tooltip, Upload } from "antd";
 import type { UploadFile } from "antd";
-import type { UploadedItem } from "../types";
+import type { UploadedFileLabel, UploadedItem } from "../types";
 
 interface ChatComposerProps {
+  // 组件只负责输入和附件交互，持久化及网络请求由 App/Hook 注入。
   isCancelling: boolean;
   isRunning: boolean;
   isUploading: boolean;
@@ -19,11 +20,12 @@ interface ChatComposerProps {
   onUpload: (items: UploadedItem[]) => Promise<void> | void;
   query: string;
   stagedItems: UploadedItem[];
-  uploadedItems: UploadedItem[];
+  uploadedItems: UploadedFileLabel[];
   onStagedItemsChange: (items: UploadedItem[]) => void;
 }
 
 function toUploadedItem(file: UploadFile): UploadedItem | null {
+  // Ant Design UploadFile 包装了浏览器 File，这里转换成应用统一类型。
   if (!file.originFileObj) {
     return null;
   }
@@ -37,6 +39,7 @@ function toUploadedItem(file: UploadFile): UploadedItem | null {
 }
 
 function uniqueUploadedItems(items: UploadedItem[]): UploadedItem[] {
+  // 同一批附件按文件名去重，服务端还会执行路径和大小校验。
   const names = new Set<string>();
   return items.filter((item) => {
     if (names.has(item.name)) {
@@ -65,6 +68,7 @@ export function ChatComposer({
   const canSubmit = query.trim().length > 0;
 
   function handleAttachmentChange(fileList: UploadFile[]) {
+    // beforeUpload=false 关闭 antd 自动上传，改由持久化会话接口统一处理。
     const nextItems = uniqueUploadedItems(
       fileList
         .map(toUploadedItem)
@@ -76,6 +80,7 @@ export function ChatComposer({
     }
 
     onStagedItemsChange(nextItems);
+    // Promise.resolve 同时兼容同步和异步 onUpload 实现，结束后清理“待上传”标签。
     void Promise.resolve(onUpload(nextItems)).finally(() => {
       onStagedItemsChange([]);
     });
@@ -112,6 +117,7 @@ export function ChatComposer({
           disabled={isRunning}
           onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={(event) => {
+            // Enter 提交，Shift+Enter 保留为多行输入。
             if (event.key === "Enter" && !event.shiftKey) {
               event.preventDefault();
               onSubmit();

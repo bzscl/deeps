@@ -18,6 +18,8 @@ python-multipart>=0.0.6     # 文件上传支持
 
 # --- 数据库与存储 (Database) ---
 mysql-connector-python>=8.0.0  # MySQL 官方驱动，用于 mysql_tools
+SQLAlchemy>=2.0.0              # 应用持久化的统一 SQL/连接池层
+psycopg[binary]>=3.2.0         # PostgreSQL 3.x 驱动，用于用户、会话和运行数据
 
 # --- 文件处理 (File Processing - upload_file_read_tool) ---
 python-docx>=1.0.0          # Word (.docx) 读取

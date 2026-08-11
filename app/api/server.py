@@ -1,315 +1,539 @@
-"""
-FastAPI 接口层与项目闭环入口
+"""FastAPI 服务入口：提供鉴权、持久化对话、文件和 WebSocket 接口。"""
 
-负责承接前端的任务提交、任务取消、文件上传/下载、输出文件列表查询和
-WebSocket 长连接。HTTP 接口只做轻量调度，真正的 DeepAgents 执行放到后台
-任务中；执行进度、工具调用和最终结果由 monitor 按 thread_id 推送给前端。
-"""
+from __future__ import annotations
 
 import asyncio
-import shutil
-import uuid
+import os
+import re
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
-from typing import List
+from typing import Annotated, Any
 
 import uvicorn
 from fastapi import (
+    Depends,
     FastAPI,
     File,
-    Form,
     HTTPException,
+    Query,
+    Request,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 
 from app.agent.main_agent import run_deep_agent
 from app.api.monitor import manager
-
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    """
-    服务生命周期入口。
-
-    启动时绑定当前事件循环到 WebSocket 管理器，确保后台 Agent 任务可以把
-    monitor 事件投递回 FastAPI 所在的 loop。
-    """
-    loop = asyncio.get_running_loop()
-    manager.set_loop(loop)
-    print(f"[Server] WebSocket Manager bound to loop: {id(loop)}")
-    yield
-
-
-# 当前文件位于 app/api/server.py，运行时目录统一收敛到 app 目录
-current_dir = Path(__file__).resolve().parent
-project_root = current_dir.parent
-
-app = FastAPI(title="DeepAgents API", lifespan=lifespan)
-
-# 保存 thread_id -> 后台 Agent 任务，用于同一会话任务替换和主动取消
-#active_tasks 是当前正在运行任务的登记表：thread_id 是任务编号，asyncio.Task 是真正运行中的后台协程   通过thread_id来找task，task控制任务，取消它就能够取消任务
-active_tasks: dict[str, asyncio.Task] = {}
-
-# output 保存每个会话最终工作区，前端只允许从这里浏览和下载生成文件
-output_dir = project_root / "output"
-output_dir.mkdir(exist_ok=True)
-
-# updated 暂存用户上传文件，run_deep_agent 启动时会复制到对应 output/session_xxx
-updated_dir = project_root / "updated"
-updated_dir.mkdir(exist_ok=True)
-
-# 教学项目通常前后端分别本地启动，这里放开跨域以便 Vite 页面直接调用 API
-# 课堂项⽬⾥，前端通常跑在
-#  Vite 
-# 端⼝，后端跑在
-#  8000 
-# 端⼝。两边不是同⼀个
-#  origin
-# ，所以这⾥放开跨域，⽅
-# 便本地调试。
-# 真实项⽬不要直接照搬
-#  allow_origins=["*"]
-# 。上线时应该改成具体前端域名，⽐如公司内⽹域名或正式站
-# 点域名。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+from app.core.database import db, public_user
+from app.core.security import (
+    create_session_token,
+    hash_password,
+    hash_session_token,
+    verify_password,
 )
 
 
-class TaskRequest(BaseModel):
-    """前端启动任务时提交的请求体。"""
+# 认证与上传限制集中从环境变量读取，便于本地和生产环境使用不同策略。
+AUTH_COOKIE_NAME = os.getenv("AUTH_COOKIE_NAME", "deepsearch_session")
+SESSION_DAYS = max(1, int(os.getenv("AUTH_SESSION_DAYS", "7")))
+COOKIE_SECURE = os.getenv("AUTH_COOKIE_SECURE", "false").lower() in {"1", "true", "yes"}
+MAX_UPLOAD_BYTES = max(1, int(os.getenv("MAX_UPLOAD_MB", "25"))) * 1024 * 1024
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
 
-    query: str
-    thread_id: str = None
-
-# 它解决的是重⼊问题：同⼀个
-#  thread_id 
-# 可能先后启动多次任务。旧任务结束时，
-# 不能把新任务在
-#  active_tasks 
-# ⾥的登记误删掉，所以必须判断
-#  active_tasks.get(thread_id) is
-# task
-# 。
-def _forget_task(thread_id: str, task: asyncio.Task) -> None:
-    """
-    清理已结束任务的登记关系。
-
-    done_callback 触发时，active_tasks 中可能已经被新任务替换；只有仍是同一个
-    task 时才删除，避免误清理同 thread_id 下刚启动的新任务。
-    """
-    if active_tasks.get(thread_id) is task:
-        active_tasks.pop(thread_id, None)
+# 上传文件和 Agent 产物按 conversation_id 分目录保存，避免不同对话互相覆盖。
+project_root = Path(__file__).resolve().parents[1]
+storage_root = Path(os.getenv("APP_STORAGE_ROOT", str(project_root))).resolve()
+output_dir = storage_root / "output"
+updated_dir = storage_root / "updated"
+output_dir.mkdir(parents=True, exist_ok=True)
+updated_dir.mkdir(parents=True, exist_ok=True)
 
 
-@app.post("/api/task")  #这里的设计就是用http建立短暂的连接，长连接再用websocket
-async def run_task(request: TaskRequest):
-    """
-    启动一次 DeepAgents 后台任务。
-
-    HTTP 请求只负责创建后台协程并立即返回，后续执行轨迹、子智能体调用和最终
-    答案都会由 monitor 通过 `/ws/{thread_id}` 推送给同一会话的前端。
-    """
-    thread_id = request.thread_id or str(uuid.uuid4()) #如果前端传了 thread_id，就用前端传的。
-
-    # 同一个 thread_id 只保留一个活跃任务，新任务会先取消旧任务，避免并发写同一会话目录
-    old_task = active_tasks.get(thread_id)
-    if old_task and not old_task.done(): #old_task 存在 并且 old_task 还没结束
-        old_task.cancel()
-
-    # create_task 把长耗时 Agent 执行交给事件循环，接口本身不用等待最终结果
-    task = asyncio.create_task(run_deep_agent(request.query, thread_id))  #run_deep_agent() 做的事情可以理解为一件事，可以交给loop异步调用，但是本质上不是事件，是个调度协程任务
-    active_tasks[thread_id] = task
-    task.add_done_callback(lambda finished_task: _forget_task(thread_id, finished_task)) #等这个后台任务结束后，自动执行 _forget_task(...) finished_task 是结束的那个 Task 对象，这个函数自动传递的。
-
-    return {"status": "started", "thread_id": thread_id}
-
-
-@app.post("/api/task/{thread_id}/cancel")
-async def cancel_task(thread_id: str):
-    """
-    取消指定 thread_id 对应的后台 Agent 任务。
-
-    注意：取消会向 asyncio.Task 注入 CancelledError。若底层第三方工具正在执行不可中断
-    的同步阻塞调用，任务可能需要等该调用返回后才会真正结束。
-    """
-    task = active_tasks.get(thread_id)
-    if not task or task.done():
-        active_tasks.pop(thread_id, None)
-        raise HTTPException(status_code=404, detail="任务不存在或已结束")
-
-    # 先发出取消信号，再短暂等待协程响；若底层阻塞中，则返回 cancelling 给前端继续展示状态
-    task.cancel() #被取消的协程会在下一个合适的 await 点收到：asyncio.CancelledError
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """应用启动时建表、恢复中断任务，并把 WebSocket 管理器绑定到当前事件循环。"""
+    await asyncio.to_thread(db.initialize)
+    recovered = await asyncio.to_thread(db.recover_interrupted_runs)
+    loop = asyncio.get_running_loop()
+    manager.set_loop(loop)
+    print(f"[Server] database ready; interrupted runs recovered: {recovered}")
     try:
-        await asyncio.wait_for(task, timeout=1.0)  
-    except asyncio.CancelledError:  #成功取消：CancelledError
-        _forget_task(thread_id, task)
-        return {"status": "cancelled", "thread_id": thread_id}
-    except asyncio.TimeoutError:
-        return {"status": "cancelling", "thread_id": thread_id}
-    except Exception as e: #任务以其他异常结束 也清理任务并返回 
-        _forget_task(thread_id, task)
-        return {"status": "cancelled", "thread_id": thread_id, "message": str(e)}
-    
-    #如果 await asyncio.wait_for(task, timeout=1.0) 没抛异常，说明任务已经正常结束了。
-    _forget_task(thread_id, task)
-    return {"status": "cancelled", "thread_id": thread_id}
+        yield
+    finally:
+        # 关闭 PostgreSQL 连接池，保证热重载和测试退出时不遗留连接。
+        await asyncio.to_thread(db.dispose)
 
 
-@app.post("/api/upload")
-async def upload_files(files: List[UploadFile] = File(...), thread_id: str = Form(...)):
-    """
-    文件上传接口 (File Upload)。
-
-    目标：
-    1. 接收用户上传的一个或多个文件。
-    2. 保存到 `updated/session_{thread_id}` 目录。
-    3. 供 Agent 在后续任务中读取和分析。
-
-    Args:
-        files (List[UploadFile]): 文件对象列表。
-        thread_id (str): 关联的任务会话 ID。
-    """
-    # 上传文件先按会话隔离保存，避免不同任务读取到彼此的附件
-    target_dir = updated_dir / f"session_{thread_id}"
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_files = []
-    for file in files:
-        file_path = target_dir / file.filename
-        # 直接复制文件流，避免大文件一次性读入内存
-        with file_path.open("wb") as buffer:  #根据 file_path 指定的位置，打开/创建一个文件  用wb模式打开，表示用二进制写入方式保存内容
-            shutil.copyfileobj(file.file, buffer)  #这句是真正把上传文件内容写到磁盘的地方。 就是把上传文件流 file.file 的内容写进这个 buffer*(打开之后的文件对象)。
-        saved_files.append(file.filename)
-
-    return {"status": "uploaded", "files": saved_files}
+app = FastAPI(title="DeepSearch Agents API", version="0.2.0", lifespan=lifespan)
+# Cookie 鉴权要求前端请求携带凭证，因此 CORS 必须显式列出可信前端来源。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Requested-With"],
+)
 
 
-@app.get("/api/download")
-async def download_file(path: str):
-    """
-    文件下载接口 (File Download)。
+@app.middleware("http")
+async def reject_untrusted_origins(request: Request, call_next):
+    """使用 Cookie 鉴权时，拒绝来自非白名单 Origin 的状态修改请求。"""
+    if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+        origin = request.headers.get("origin")
+        if origin and origin not in ALLOWED_ORIGINS:
+            return Response(status_code=403, content="不受信任的请求来源")
+    return await call_next(request)
 
-    目标：
-    1. 根据绝对路径下载文件。
-    2. 严格的安全检查，防止越权访问。
 
-    Args:
-        path (str): 文件的绝对路径 (通常从 list_files 接口获取)。
-    """
+class RegisterRequest(BaseModel):
+    """注册请求的长度约束；更细的格式校验在 _validate_registration 中完成。"""
+    username: str = Field(min_length=3, max_length=32)
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class LoginRequest(BaseModel):
+    """login 字段同时接受用户名或邮箱。"""
+    login: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class ConversationCreateRequest(BaseModel):
+    """创建对话时允许省略标题，首次提问后会自动生成标题。"""
+    title: str = Field(default="新对话", max_length=120)
+
+
+class ConversationUpdateRequest(BaseModel):
+    """当前只允许修改对话标题。"""
+    title: str = Field(min_length=1, max_length=120)
+
+
+class RunRequest(BaseModel):
+    """一次 Agent 运行的用户问题，保留较高上限以支持长文档任务。"""
+    query: str = Field(min_length=1, max_length=100_000)
+
+
+def _set_auth_cookie(response: Response, token: str) -> None:
+    """把原始 Session Token 写入 HttpOnly Cookie，阻止前端脚本读取。"""
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_DAYS * 24 * 60 * 60,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        path="/",
+    )
+
+
+def _session_request_metadata(request: Request) -> tuple[str | None, str | None]:
+    """提取登录会话审计信息，不把它作为鉴权依据。"""
+    ip_address = request.client.host if request.client else None
+    return ip_address, request.headers.get("user-agent")
+
+
+def require_user(request: Request) -> dict[str, Any]:
+    """FastAPI 依赖：校验 Cookie，并返回当前有效用户。"""
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+    if not token:
+        raise HTTPException(status_code=401, detail="请先登录")
+    user = db.authenticate_session(hash_session_token(token))
+    if user is None:
+        raise HTTPException(status_code=401, detail="登录已过期，请重新登录")
+    return user
+
+
+# 路由参数声明为 CurrentUser 后，会在进入业务逻辑前统一完成鉴权。
+CurrentUser = Annotated[dict[str, Any], Depends(require_user)]
+
+
+def _validate_registration(payload: RegisterRequest) -> tuple[str, str]:
+    """规范化用户名和邮箱，并限制用户名字符集与邮箱基本格式。"""
+    username = payload.username.strip()
+    email = payload.email.strip().lower()
+    if not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff]{3,32}", username):
+        raise HTTPException(status_code=422, detail="用户名只能包含中英文、数字、下划线或连字符")
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(status_code=422, detail="邮箱格式不正确")
+    return username, email
+
+
+async def _create_login_session(
+    user: dict[str, Any], request: Request, response: Response
+) -> None:
+    """生成登录 Token；数据库只存哈希，浏览器只接收原始 Token。"""
+    token = create_session_token()
+    ip_address, user_agent = _session_request_metadata(request)
+    await asyncio.to_thread(
+        db.create_auth_session,
+        user["id"],
+        hash_session_token(token),
+        timedelta(days=SESSION_DAYS),
+        ip_address,
+        user_agent,
+    )
+    _set_auth_cookie(response, token)
+
+
+@app.get("/api/health")
+async def health():
+    """供本地检查或部署探针判断 API 是否存活。"""
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/register", status_code=201)
+async def register(
+    payload: RegisterRequest, request: Request, response: Response
+):
+    """创建用户并直接建立登录会话，注册成功后无需再次登录。"""
+    username, email = _validate_registration(payload)
+    # scrypt 计算属于 CPU 密集任务，放到线程池避免卡住异步事件循环。
+    encoded_password = await asyncio.to_thread(hash_password, payload.password)
     try:
-        # resolve 后再做 is_relative_to，防止 `../` 之类的路径穿越到 output 之外
-        abs_path = Path(path).resolve()
-        output_abs = output_dir.resolve()
-
-        if not abs_path.is_relative_to(output_abs):
-            return {"error": "拒绝访问: 只能下载输出目录下的文件"}
-    except Exception:
-        return {"error": "无效的路径参数"}
-
-    if not abs_path.exists():
-        return {"error": "文件不存在"}
-
-    # FileResponse 会以流式响应返回文件内容，并让浏览器使用原文件名下载
-    return FileResponse(abs_path, filename=abs_path.name)
+        user = await asyncio.to_thread(db.create_user, username, email, encoded_password)
+    except IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="用户名或邮箱已被使用") from exc
+    await _create_login_session(user, request, response)
+    return {"user": public_user(user)}
 
 
-@app.get("/api/files")
-async def list_files(path: str):
-    """
-    文件列表查询接口 (File Explorer)。
+@app.post("/api/auth/login")
+async def login(payload: LoginRequest, request: Request, response: Response):
+    """使用用户名或邮箱验证密码，成功后签发新的服务端 Session。"""
+    user = await asyncio.to_thread(db.get_user_by_login, payload.login)
+    password_valid = user is not None and await asyncio.to_thread(
+        verify_password, payload.password, user["password_hash"]
+    )
+    if not password_valid or user is None:
+        raise HTTPException(status_code=401, detail="账号或密码错误")
+    await _create_login_session(user, request, response)
+    return {"user": public_user(user)}
 
-    目标：
-    1. 列出指定目录下的所有生成文件。
-    2. 提供文件元数据（大小、修改时间、下载所需路径）。
-    3. 严格的安全检查，防止路径遍历攻击。
 
-    Args:
-        path (str): 目标目录的绝对路径 (必须在 output 目录下)。
-    """
-    print(f"[DEBUG] 请求文件列表: {path}")
+@app.post("/api/auth/logout", status_code=204)
+async def logout(request: Request, response: Response):
+    """同时撤销数据库 Session 和浏览器 Cookie，避免仅清 Cookie 留下有效令牌。"""
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+    if token:
+        await asyncio.to_thread(db.revoke_auth_session, hash_session_token(token))
+    response.delete_cookie(AUTH_COOKIE_NAME, path="/")
 
-    try:
-        # 和下载接口保持同一条安全边界：前端只能查看 output 目录内部内容
-        abs_path = Path(path).resolve()  #得到传输的路径
-        output_abs = output_dir.resolve() #得到output的路径
 
-        if not abs_path.is_relative_to(output_abs):  #如果一致才能访问
-            print(f"[ERROR] 拒绝访问: {abs_path} 不在 {output_abs} 目录下")
-            return {"error": "拒绝访问: 只能访问输出目录下的文件"}
+@app.get("/api/auth/me")
+async def get_me(user: CurrentUser):
+    """前端刷新页面时用此接口恢复当前登录用户。"""
+    return {"user": public_user(user)}
 
-    except Exception as e:
-        print(f"[ERROR] 路径解析失败: {e}")
-        return {"error": f"路径无效: {e}"}
 
-    if not abs_path.exists():
-        return {"error": "目录不存在"}
+@app.post("/api/conversations", status_code=201)
+async def create_conversation(payload: ConversationCreateRequest, user: CurrentUser):
+    """创建归属于当前用户的持久化对话。"""
+    conversation = await asyncio.to_thread(
+        db.create_conversation, user["id"], payload.title
+    )
+    return {"conversation": conversation}
 
-    files = []
-    try:
-        # 递归返回文件元数据，前端据此渲染文件列表并发起下载请求
-        for file_path in abs_path.rglob("*"):  #递归遍历这个目录下所有文件和子目录
-            if file_path.is_file():  #只保留文件，不返回目录。
-                stat = file_path.stat() #读取文件元数据，
+
+@app.get("/api/conversations")
+async def list_conversations(user: CurrentUser, limit: int = Query(100, ge=1, le=200)):
+    """只返回当前用户的对话列表。"""
+    conversations = await asyncio.to_thread(db.list_conversations, user["id"], limit)
+    return {"conversations": conversations}
+
+
+def _conversation_or_404(user_id: str, conversation_id: str) -> dict[str, Any]:
+    """统一执行对话存在性与用户所有权校验，失败时不泄露他人对话信息。"""
+    conversation = db.get_conversation(user_id, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return conversation
+
+
+def _conversation_roots(conversation_id: str) -> tuple[Path, Path]:
+    """返回该对话的上传目录和输出目录。"""
+    return (
+        updated_dir / f"conversation_{conversation_id}",
+        output_dir / f"conversation_{conversation_id}",
+    )
+
+
+def _list_files(conversation_id: str) -> list[dict[str, Any]]:
+    """合并上传文件和 Agent 产物，输出前端统一使用的文件元数据。"""
+    upload_root, output_root = _conversation_roots(conversation_id)
+    files: list[dict[str, Any]] = []
+    uploaded_names: set[str] = set()
+    # 先记录上传文件相对路径，避免同名文件在 output 中被重复展示。
+    if upload_root.exists():
+        for file_path in upload_root.rglob("*"):
+            if file_path.is_file():
+                relative = file_path.relative_to(upload_root).as_posix()
+                uploaded_names.add(relative)
+                stat = file_path.stat()
                 files.append(
                     {
                         "name": file_path.name,
                         "type": "file",
-                        "path": str(file_path),
+                        "kind": "upload",
+                        "path": relative,
                         "size": stat.st_size,
                         "mtime": stat.st_mtime,
                     }
                 )
+    if output_root.exists():
+        for file_path in output_root.rglob("*"):
+            if file_path.is_file():
+                relative = file_path.relative_to(output_root).as_posix()
+                if relative in uploaded_names:
+                    continue
+                stat = file_path.stat()
+                files.append(
+                    {
+                        "name": file_path.name,
+                        "type": "file",
+                        "kind": "output",
+                        "path": relative,
+                        "size": stat.st_size,
+                        "mtime": stat.st_mtime,
+                    }
+                )
+    files.sort(key=lambda item: item["mtime"], reverse=True)
+    return files
 
-    except Exception as e:
-        print(f"[ERROR] 遍历文件失败: {e}")
-        return {"error": str(e)}
 
-    # 最新生成的文件排在前面，方便用户优先看到本次任务产物
-    files.sort(key=lambda x: x.get("mtime", 0), reverse=True)
-    print(f"[DEBUG] 找到 {len(files)} 个文件")
-    return {"files": files}
+@app.get("/api/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, user: CurrentUser):
+    """恢复完整对话轮次、运行事件和文件列表。"""
+    detail = await asyncio.to_thread(
+        db.get_conversation_detail, user["id"], conversation_id
+    )
+    if detail is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    detail["files"] = await asyncio.to_thread(_list_files, conversation_id)
+    return detail
 
 
-@app.websocket("/ws/{thread_id}")
-async def websocket_endpoint(websocket: WebSocket, thread_id: str):
-    """
-    WebSocket 实时通讯核心接口 (Real-time Communication)。
+@app.patch("/api/conversations/{conversation_id}")
+async def update_conversation(
+    conversation_id: str, payload: ConversationUpdateRequest, user: CurrentUser
+):
+    """重命名当前用户拥有的对话。"""
+    updated = await asyncio.to_thread(
+        db.rename_conversation, user["id"], conversation_id, payload.title
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return {
+        "conversation": await asyncio.to_thread(
+            db.get_conversation, user["id"], conversation_id
+        )
+    }
 
-    连接建立后，ConnectionManager 会用 thread_id 保存 WebSocket。monitor 后续
-    发送事件时只需要按 thread_id 查找连接，就能把进度推给对应页面。循环中的
-    receive_text 用于接收前端心跳，避免连接空闲断开。
-    """
-    print(f"会话向我们发起了请求，要求建立连接：{thread_id} 对应：{websocket}")
 
-    # 连接建立后立即按 thread_id 注册，monitor 后续才能把事件定向推给当前页面
-    await manager.connect(websocket, thread_id)
+# 只保存当前进程内正在执行的任务，用于取消操作；历史状态仍以 PostgreSQL 为准。
+# 映射结构：conversation_id -> (run_id, asyncio task)
+active_tasks: dict[str, tuple[str, asyncio.Task[None]]] = {}
 
+
+def _forget_task(
+    conversation_id: str, run_id: str, task: asyncio.Task[None]
+) -> None:
+    """后台任务结束后清理内存引用，并读取异常避免出现未处理警告。"""
+    registered = active_tasks.get(conversation_id)
+    if registered and registered[0] == run_id and registered[1] is task:
+        active_tasks.pop(conversation_id, None)
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+
+
+@app.delete("/api/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(conversation_id: str, user: CurrentUser):
+    """软删除对话；执行中的任务必须先取消，避免任务继续写入已删除对话。"""
+    _conversation_or_404(user["id"], conversation_id)
+    if conversation_id in active_tasks:
+        raise HTTPException(status_code=409, detail="请先取消当前正在执行的任务")
+    deleted = await asyncio.to_thread(
+        db.delete_conversation, user["id"], conversation_id
+    )
+    if not deleted:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+
+@app.post("/api/conversations/{conversation_id}/runs", status_code=202)
+async def start_run(conversation_id: str, payload: RunRequest, user: CurrentUser):
+    """持久化用户问题并启动后台 Agent，立即返回 run_id 给前端。"""
+    clean_query = payload.query.strip()
+    if not clean_query:
+        raise HTTPException(status_code=422, detail="请输入研搜任务")
     try:
+        run = await asyncio.to_thread(
+            db.create_run, user["id"], conversation_id, clean_query
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    # 当前问题已由 create_run 写入数据库，因此恢复历史时排除本次 run，避免重复传入。
+    history = await asyncio.to_thread(
+        db.get_history_messages, conversation_id, run["id"]
+    )
+    # 长任务不阻塞 HTTP 响应；执行进度通过 WebSocket 推送并写入 run_events。
+    task = asyncio.create_task(
+        run_deep_agent(clean_query, conversation_id, run["id"], history)
+    )
+    active_tasks[conversation_id] = (run["id"], task)
+    task.add_done_callback(
+        lambda finished: _forget_task(conversation_id, run["id"], finished)
+    )
+    return {
+        "status": "started",
+        "conversation_id": conversation_id,
+        "thread_id": conversation_id,
+        "run_id": run["id"],
+    }
+
+
+@app.post("/api/conversations/{conversation_id}/runs/{run_id}/cancel")
+async def cancel_run(conversation_id: str, run_id: str, user: CurrentUser):
+    """取消当前进程中的 Agent 任务，并等待其 finally 完成数据库状态更新。"""
+    _conversation_or_404(user["id"], conversation_id)
+    registered = active_tasks.get(conversation_id)
+    if not registered or registered[0] != run_id or registered[1].done():
+        raise HTTPException(status_code=404, detail="任务不存在或已结束")
+    task = registered[1]
+    task.cancel()
+    try:
+        # shield 防止 wait_for 超时再次取消任务；任务可继续执行自己的清理逻辑。
+        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+    except asyncio.CancelledError:
+        _forget_task(conversation_id, run_id, task)
+        return {"status": "cancelled", "conversation_id": conversation_id, "run_id": run_id}
+    except asyncio.TimeoutError:
+        return {"status": "cancelling", "conversation_id": conversation_id, "run_id": run_id}
+    except Exception:
+        _forget_task(conversation_id, run_id, task)
+    return {"status": "cancelled", "conversation_id": conversation_id, "run_id": run_id}
+
+
+@app.post("/api/conversations/{conversation_id}/files")
+async def upload_files(
+    conversation_id: str,
+    user: CurrentUser,
+    files: list[UploadFile] = File(...),
+):
+    """把附件保存到当前对话的隔离目录，并限制文件名和单文件大小。"""
+    _conversation_or_404(user["id"], conversation_id)
+    upload_root, _ = _conversation_roots(conversation_id)
+    upload_root.mkdir(parents=True, exist_ok=True)
+    saved_files: list[str] = []
+    for upload in files:
+        # Path.name 丢弃客户端传来的目录部分，避免直接信任完整文件名。
+        filename = Path(upload.filename or "").name.strip()
+        if not filename or filename in {".", ".."}:
+            raise HTTPException(status_code=422, detail="文件名无效")
+        target = (upload_root / filename).resolve()
+        # resolve + is_relative_to 是第二层路径穿越防护。
+        if not target.is_relative_to(upload_root.resolve()):
+            raise HTTPException(status_code=422, detail="文件名无效")
+        size = 0
+        try:
+            with target.open("wb") as destination:
+                # 分块写入，避免大文件一次性占用过多内存。
+                while chunk := await upload.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"单个文件不能超过 {MAX_UPLOAD_BYTES // 1024 // 1024} MB",
+                        )
+                    destination.write(chunk)
+        except Exception:
+            # 上传中途失败时删除残缺文件。
+            target.unlink(missing_ok=True)
+            raise
+        finally:
+            await upload.close()
+        saved_files.append(filename)
+    return {"status": "uploaded", "files": saved_files}
+
+
+@app.get("/api/conversations/{conversation_id}/files")
+async def list_files(conversation_id: str, user: CurrentUser):
+    """列出当前用户指定对话中的上传文件和生成文件。"""
+    _conversation_or_404(user["id"], conversation_id)
+    return {"files": await asyncio.to_thread(_list_files, conversation_id)}
+
+
+@app.get("/api/conversations/{conversation_id}/files/download")
+async def download_file(
+    conversation_id: str,
+    user: CurrentUser,
+    path: str = Query(...),
+    kind: str = Query("output", pattern="^(upload|output)$"),
+):
+    """下载对话文件；解析后的目标必须仍位于所属对话目录。"""
+    _conversation_or_404(user["id"], conversation_id)
+    upload_root, output_root = _conversation_roots(conversation_id)
+    root = upload_root if kind == "upload" else output_root
+    target = (root / path).resolve()
+    if not target.is_relative_to(root.resolve()) or not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(target, filename=target.name)
+
+
+@app.websocket("/ws/conversations/{conversation_id}")
+async def websocket_endpoint(websocket: WebSocket, conversation_id: str):
+    """建立对话级事件通道，并分别校验来源、登录状态和对话所有权。"""
+    # WebSocket 不经过普通 HTTP 中间件，因此这里必须重复执行 Origin 校验。
+    origin = websocket.headers.get("origin")
+    if origin and origin not in ALLOWED_ORIGINS:
+        await websocket.close(code=4403)
+        return
+    # 握手阶段从 HttpOnly Cookie 读取 Token，并在服务端验证哈希 Session。
+    token = websocket.cookies.get(AUTH_COOKIE_NAME)
+    user = (
+        await asyncio.to_thread(db.authenticate_session, hash_session_token(token))
+        if token
+        else None
+    )
+    if user is None:
+        await websocket.close(code=4401)
+        return
+    # 登录成功不代表可以订阅任意 conversation_id，还需要检查所属用户。
+    conversation = await asyncio.to_thread(
+        db.get_conversation, user["id"], conversation_id
+    )
+    if conversation is None:
+        await websocket.close(code=4404)
+        return
+
+    await manager.connect(websocket, conversation_id)
+    try:
+        # 客户端定时发送心跳文本，服务端回复 pong 保持连接并检测断线。
         while True:
-            # 前端通常发送 ping 心跳；服务端回复 pong，顺便维持连接活跃
             data = await websocket.receive_text()
-            await websocket.send_json(
-                {"type": "pong", "message": f"服务端已收到: {data}"}
-            )
-
+            await websocket.send_json({"type": "pong", "message": data})
     except WebSocketDisconnect:
-        # 只移除当前 WebSocket 实例，避免旧连接断开时误删同 thread_id 的新连接
-        manager.disconnect(websocket, thread_id)
-        print(f"[WebSocket] 客户端已断开: {thread_id}")
-
-    except Exception as e:
-        print(f"[WebSocket] 连接异常: {e}")
-        manager.disconnect(websocket, thread_id)
+        manager.disconnect(websocket, conversation_id)
+    except Exception as exc:
+        print(f"[WebSocket] connection failed: {exc}")
+        manager.disconnect(websocket, conversation_id)
 
 
 if __name__ == "__main__":
-    uvicorn.run("api.server:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app.api.server:app", host="0.0.0.0", port=8000, reload=True)

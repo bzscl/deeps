@@ -10,6 +10,7 @@ import { getDownloadUrl } from "../lib/api";
 import type { OutputFile } from "../types";
 
 function formatBytes(value: number): string {
+  // 文件大小来自后端字节数，按最合适的单位展示。
   if (value < 1024) {
     return `${value} B`;
   }
@@ -20,6 +21,7 @@ function formatBytes(value: number): string {
 }
 
 function formatMtime(value: number): string {
+  // 后端 mtime 是 Unix 秒，JavaScript Date 需要毫秒。
   const date = new Date(value * 1000);
   if (Number.isNaN(date.getTime())) {
     return "未知时间";
@@ -34,6 +36,7 @@ function formatMtime(value: number): string {
 }
 
 function FileIcon({ name }: { name: string }) {
+  // 只根据扩展名选择图标，不根据扩展名判断文件安全性。
   if (name.endsWith(".pdf")) {
     return <FilePdfOutlined aria-hidden />;
   }
@@ -44,12 +47,15 @@ function FileIcon({ name }: { name: string }) {
 }
 
 interface FileDockProps {
+  // 下载接口必须带 conversationId，后端据此再次校验用户所有权。
+  conversationId: string;
   files: OutputFile[];
   onRefresh: () => void;
   sessionPath: string;
 }
 
-export function FileDock({ files, onRefresh, sessionPath }: FileDockProps) {
+export function FileDock({ conversationId, files, onRefresh, sessionPath }: FileDockProps) {
+  // sessionPath 仅用于展示安全的相对工作区信息，不应暴露服务器绝对路径。
   return (
     <section className="console-panel file-panel" aria-labelledby="file-title">
       <div className="panel-heading">
@@ -77,7 +83,7 @@ export function FileDock({ files, onRefresh, sessionPath }: FileDockProps) {
       ) : (
         <ul className="file-list">
           {files.map((file) => (
-            <li className="file-item" key={file.path}>
+            <li className="file-item" key={`${file.kind}-${file.path}`}>
               <div className="file-icon">
                 <FileIcon name={file.name} />
               </div>
@@ -91,7 +97,7 @@ export function FileDock({ files, onRefresh, sessionPath }: FileDockProps) {
                 <Button
                   aria-label={`下载 ${file.name}`}
                   className="icon-button"
-                  href={getDownloadUrl(file.path)}
+                  href={getDownloadUrl(conversationId, file.path, file.kind)}
                   icon={<DownloadOutlined />}
                   shape="circle"
                 />

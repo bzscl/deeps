@@ -19,8 +19,11 @@ VITE_WS_BASE_URL=ws://localhost:8000
 
 ## Backend Contract
 
-- `POST /api/task`
-- `POST /api/upload`
-- `GET /api/files`
-- `GET /api/download`
-- `WebSocket /ws/{thread_id}`
+- `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`
+- `GET/POST /api/conversations`
+- `GET/PATCH/DELETE /api/conversations/{conversation_id}`
+- `POST /api/conversations/{conversation_id}/runs`
+- `GET/POST /api/conversations/{conversation_id}/files`
+- `WebSocket /ws/conversations/{conversation_id}`
+
+All protected HTTP requests use an HttpOnly login cookie with `credentials: include`.
