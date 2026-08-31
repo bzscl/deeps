@@ -8,6 +8,8 @@
 app/output
 app/updated
 app/data/
+# 用户上传的知识库原始文件（运行时数据，不进入代码仓库）
+/data/knowledge/
 /out-tsc
 # Only exists if Bazel was run
 /bazel-out

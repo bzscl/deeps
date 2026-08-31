@@ -25,6 +25,7 @@ from app.api.context import (
     set_run_context,
     set_session_context,
     set_thread_context,
+    set_user_context,
 )
 from app.api.monitor import monitor
 from app.core.database import db
@@ -58,6 +59,8 @@ async def run_deep_agent(
     conversation_id: str,
     run_id: str,
     history: list[dict[str, str]] | None = None,
+    *,
+    user_id: str | None = None,
 ) -> None:
     """
     异步流式执行主智能体
@@ -105,6 +108,7 @@ async def run_deep_agent(
     session_dir_token = set_session_context(session_dir_str)
     session_id_token = set_thread_context(conversation_id)
     run_id_token = set_run_context(run_id)
+    user_id_token = set_user_context(user_id) if user_id else None
 
     # 前端拿到工作目录后，可以展示本次任务生成的 Markdown/PDF 等产物
     monitor.report_session_dir(session_dir_str)
@@ -187,7 +191,12 @@ async def run_deep_agent(
         monitor._emit("error", f"执行主智能发生异常信息：{str(e)}")
     finally:
         # 任务结束后恢复 ContextVar，避免后续请求复用到本次会话目录或 thread_id
-        reset_session_context(session_dir_token, session_id_token, run_id_token)
+        reset_session_context(
+            session_dir_token,
+            session_id_token,
+            run_id_token,
+            user_id_token,
+        )
 
 
 if __name__ == "__main__":

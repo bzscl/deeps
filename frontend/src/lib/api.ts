@@ -4,6 +4,11 @@ import type {
   ConversationDetailResponse,
   ConversationSummary,
   FileListResponse,
+  IngestionJob,
+  KnowledgeBase,
+  KnowledgeDocument,
+  KnowledgeSearchResponse,
+  KnowledgeUploadResponse,
   TaskResponse,
   UploadResponse,
   User
@@ -42,9 +47,17 @@ async function requestJson<T>(input: RequestInfo | URL, init?: RequestInit): Pro
 
   if (!response.ok) {
     // FastAPI 错误通常位于 detail 字段；非 JSON 响应则回退到文本或状态码。
-    const message =
+    const detail =
       typeof payload === "object" && payload && "detail" in payload
-        ? String(payload.detail)
+        ? payload.detail
+        : undefined;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : detail && typeof detail === "object" && "message" in detail
+          ? String(detail.message)
+          : detail !== undefined
+            ? JSON.stringify(detail)
         : typeof payload === "string" && payload
           ? payload
           : `HTTP ${response.status}`;
@@ -162,4 +175,99 @@ export function getDownloadUrl(
   url.searchParams.set("path", path);
   url.searchParams.set("kind", kind);
   return url.toString();
+}
+
+// 自建知识库 ---------------------------------------------------------------
+export async function listKnowledgeBases(): Promise<{ knowledge_bases: KnowledgeBase[] }> {
+  return requestJson(apiUrl("/api/knowledge-bases"));
+}
+
+export async function createKnowledgeBase(
+  name: string,
+  description: string
+): Promise<{ knowledge_base: KnowledgeBase }> {
+  return requestJson(
+    apiUrl("/api/knowledge-bases"),
+    jsonRequest("POST", { name, description })
+  );
+}
+
+export async function updateKnowledgeBase(
+  knowledgeBaseId: string,
+  values: { name?: string; description?: string }
+): Promise<{ knowledge_base: KnowledgeBase }> {
+  return requestJson(
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`),
+    jsonRequest("PATCH", values)
+  );
+}
+
+export async function deleteKnowledgeBase(knowledgeBaseId: string): Promise<void> {
+  return requestJson(
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`),
+    { method: "DELETE" }
+  );
+}
+
+export async function listKnowledgeDocuments(
+  knowledgeBaseId: string
+): Promise<{ documents: KnowledgeDocument[] }> {
+  return requestJson(
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents`)
+  );
+}
+
+export async function uploadKnowledgeDocument(
+  knowledgeBaseId: string,
+  file: File
+): Promise<KnowledgeUploadResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  return requestJson(
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents`),
+    { method: "POST", body: formData }
+  );
+}
+
+export async function retryKnowledgeDocument(
+  knowledgeBaseId: string,
+  documentId: string
+): Promise<KnowledgeUploadResponse> {
+  return requestJson(
+    apiUrl(
+      `/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}/ingest`
+    ),
+    { method: "POST" }
+  );
+}
+
+export async function deleteKnowledgeDocument(
+  knowledgeBaseId: string,
+  documentId: string
+): Promise<void> {
+  return requestJson(
+    apiUrl(
+      `/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}`
+    ),
+    { method: "DELETE" }
+  );
+}
+
+export async function getIngestionJob(jobId: string): Promise<{ job: IngestionJob }> {
+  return requestJson(apiUrl(`/api/knowledge-ingestion-jobs/${encodeURIComponent(jobId)}`));
+}
+
+export async function searchKnowledgeBase(
+  knowledgeBaseId: string,
+  values: {
+    query: string;
+    limit: number;
+    min_score: number | null;
+    include_context: boolean;
+  }
+): Promise<KnowledgeSearchResponse> {
+  return requestJson(
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/search`),
+    jsonRequest("POST", values)
+  );
 }

@@ -114,3 +114,90 @@ export interface UploadedFileLabel {
   uid: string;
   name: string;
 }
+
+/** 自建知识库元数据。 */
+export interface KnowledgeBase {
+  id: string;
+  owner_user_id: string;
+  name: string;
+  description: string;
+  embedding_model: string;
+  embedding_dimension: number;
+  status: "active" | "deleted" | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type KnowledgeDocumentStatus =
+  | "uploaded"
+  | "parsing"
+  | "chunking"
+  | "embedding"
+  | "indexing"
+  | "ready"
+  | "failed"
+  | "deleted"
+  | string;
+
+/** PostgreSQL 中保存的知识库文档记录。 */
+export interface KnowledgeDocument {
+  id: string;
+  knowledge_base_id: string;
+  filename: string;
+  storage_path: string;
+  file_hash: string;
+  mime_type: string | null;
+  file_size: number;
+  status: KnowledgeDocumentStatus;
+  chunk_count: number;
+  token_count: number;
+  error_message: string | null;
+  metadata_json: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IngestionJob {
+  id: string;
+  document_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | string;
+  progress: number;
+  current_stage: string;
+  retry_count: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface KnowledgeUploadResponse {
+  document: KnowledgeDocument;
+  job: IngestionJob;
+}
+
+/** Milvus 排序后、由 PostgreSQL 恢复正文的检索结果。 */
+export interface KnowledgeSearchResult {
+  chunk_id: string;
+  knowledge_base_id: string;
+  document_id: string;
+  filename: string;
+  mime_type: string | null;
+  chunk_index: number;
+  content: string;
+  content_hash: string;
+  page_start: number | null;
+  page_end: number | null;
+  heading_path: string[];
+  source_block_indices: number[];
+  estimated_tokens: number;
+  document_metadata: Record<string, unknown>;
+  score: number;
+  citation: string;
+}
+
+export interface KnowledgeSearchResponse {
+  query: string;
+  results: KnowledgeSearchResult[];
+  context?: string;
+}

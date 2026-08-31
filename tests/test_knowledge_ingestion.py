@@ -1,0 +1,214 @@
+"""Tests for the document ingestion coordinator without external services."""
+
+from __future__ import annotations
+
+import hashlib
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from app.core.database import Database
+from app.knowledge.ingestion import (
+    DocumentIngestionError,
+    DocumentIngestionService,
+)
+from app.knowledge.repository import KnowledgeRepository
+
+
+class FakeEmbeddingProvider:
+    model = "intfloat/multilingual-e5-small"
+    dimension = 4
+
+    def __init__(self) -> None:
+        self.received_texts: list[str] = []
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.received_texts = list(texts)
+        return [
+            [1.0, float(index), 0.0, 0.0]
+            for index, _text in enumerate(texts)
+        ]
+
+
+class FakeMilvusStore:
+    dimension = 4
+
+    def __init__(self, *, fail_insert: bool = False) -> None:
+        self.fail_insert = fail_insert
+        self.deleted_document_ids: list[str] = []
+        self.rows: list[dict[str, Any]] = []
+        self.flush: bool | None = None
+
+    def delete_document(self, document_id: str) -> dict[str, Any]:
+        self.deleted_document_ids.append(document_id)
+        if len(self.deleted_document_ids) > 1:
+            self.rows = []
+        return {"delete_count": len(self.rows)}
+
+    def insert_chunks(
+        self, rows: list[dict[str, Any]], flush: bool = False
+    ) -> dict[str, Any]:
+        self.rows = list(rows)
+        self.flush = flush
+        if self.fail_insert:
+            raise RuntimeError("simulated Milvus failure")
+        return {
+            "insert_count": len(rows),
+            "ids": [row["chunk_id"] for row in rows],
+        }
+
+
+class KnowledgeIngestionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        database_path = root / "ingestion.sqlite3"
+        self.database = Database(
+            f"sqlite+pysqlite:///{database_path.as_posix()}"
+        )
+        self.database.initialize()
+        self.repository = KnowledgeRepository(self.database)
+        self.user = self.database.create_user(
+            "ingestion_user",
+            "ingestion@example.com",
+            "test-password-hash",
+        )
+        self.knowledge_base = self.repository.create_knowledge_base(
+            self.user["id"],
+            "测试知识库",
+            embedding_model=FakeEmbeddingProvider.model,
+            embedding_dimension=FakeEmbeddingProvider.dimension,
+        )
+        self.document_path = root / "bilingual.txt"
+        self.document_path.write_text(
+            "企业面临供应链中断风险。\n\n"
+            "The company has supplier concentration risk.",
+            encoding="utf-8",
+        )
+        content = self.document_path.read_bytes()
+        self.document = self.repository.create_document(
+            self.user["id"],
+            self.knowledge_base["id"],
+            self.document_path.name,
+            str(self.document_path),
+            hashlib.sha256(content).hexdigest(),
+            "text/plain",
+            len(content),
+            {"uploaded_by": "test"},
+        )
+
+    def tearDown(self) -> None:
+        self.database.dispose()
+        self.temp_dir.cleanup()
+
+    def _service(
+        self, vector_store: FakeMilvusStore
+    ) -> tuple[DocumentIngestionService, FakeEmbeddingProvider]:
+        embeddings = FakeEmbeddingProvider()
+        service = DocumentIngestionService(
+            repository=self.repository,
+            embedding_provider=embeddings,
+            vector_store=vector_store,
+        )
+        return service, embeddings
+
+    def test_complete_pipeline_uses_same_chunk_ids_in_both_stores(self) -> None:
+        milvus = FakeMilvusStore()
+        service, embeddings = self._service(milvus)
+
+        result = service.ingest_document(
+            self.user["id"],
+            self.knowledge_base["id"],
+            self.document["id"],
+        )
+
+        self.assertEqual("ready", result.status)
+        self.assertGreater(result.chunk_count, 0)
+        self.assertTrue(milvus.flush)
+        self.assertEqual([self.document["id"]], milvus.deleted_document_ids)
+        self.assertTrue(all(len(row["embedding"]) == 4 for row in milvus.rows))
+        self.assertTrue(any("bilingual.txt" in text for text in embeddings.received_texts))
+
+        chunk_ids = [row["chunk_id"] for row in milvus.rows]
+        stored_chunks = self.repository.get_chunks_by_ids(
+            self.user["id"], self.knowledge_base["id"], chunk_ids
+        )
+        self.assertEqual(chunk_ids, [chunk["id"] for chunk in stored_chunks])
+
+        document = self.repository.get_document(
+            self.user["id"], self.knowledge_base["id"], self.document["id"]
+        )
+        self.assertEqual("ready", document["status"])
+        self.assertEqual(result.chunk_count, document["chunk_count"])
+        self.assertEqual("plain-text", document["metadata_json"]["parser"])
+
+        job = self.repository.get_ingestion_job(result.job_id)
+        self.assertEqual("completed", job["status"])
+        self.assertEqual(100, job["progress"])
+
+    def test_milvus_failure_marks_job_and_document_failed(self) -> None:
+        milvus = FakeMilvusStore(fail_insert=True)
+        service, _embeddings = self._service(milvus)
+
+        with self.assertRaises(DocumentIngestionError) as caught:
+            service.ingest_document(
+                self.user["id"],
+                self.knowledge_base["id"],
+                self.document["id"],
+            )
+
+        error = caught.exception
+        self.assertEqual("indexing", error.stage)
+        self.assertIsNotNone(error.job_id)
+        # Once before replacement and once as failure cleanup.
+        self.assertEqual(
+            [self.document["id"], self.document["id"]],
+            milvus.deleted_document_ids,
+        )
+        self.assertEqual([], milvus.rows)
+
+        document = self.repository.get_document(
+            self.user["id"], self.knowledge_base["id"], self.document["id"]
+        )
+        self.assertEqual("failed", document["status"])
+        self.assertIn("simulated Milvus failure", document["error_message"])
+
+        job = self.repository.get_ingestion_job(error.job_id)
+        self.assertEqual("failed", job["status"])
+        self.assertEqual("indexing", job["current_stage"])
+
+        # Reuse the failed job after Milvus recovers.
+        milvus.fail_insert = False
+        result = service.ingest_document(
+            self.user["id"],
+            self.knowledge_base["id"],
+            self.document["id"],
+            job_id=error.job_id,
+        )
+        self.assertEqual("ready", result.status)
+        retried_job = self.repository.get_ingestion_job(error.job_id)
+        self.assertEqual("completed", retried_job["status"])
+        self.assertEqual(1, retried_job["retry_count"])
+
+    def test_wrong_owner_is_rejected_without_creating_a_job(self) -> None:
+        other_user = self.database.create_user(
+            "other_user", "other@example.com", "test-password-hash"
+        )
+        service, _embeddings = self._service(FakeMilvusStore())
+
+        with self.assertRaises(LookupError):
+            service.ingest_document(
+                other_user["id"],
+                self.knowledge_base["id"],
+                self.document["id"],
+            )
+
+        document = self.repository.get_document(
+            self.user["id"], self.knowledge_base["id"], self.document["id"]
+        )
+        self.assertEqual("uploaded", document["status"])
+
+
+if __name__ == "__main__":
+    unittest.main()

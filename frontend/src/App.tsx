@@ -1,5 +1,6 @@
 import {
   ApiOutlined,
+  BookOutlined,
   BranchesOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
@@ -15,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthScreen } from "./components/AuthScreen";
 import { ChatComposer } from "./components/ChatComposer";
 import { ConversationThread } from "./components/ConversationThread";
+import { KnowledgeWorkspace } from "./components/KnowledgeWorkspace";
 import { useDeepAgentSession } from "./hooks/useDeepAgentSession";
 import {
   ApiError,
@@ -25,6 +27,8 @@ import {
   logoutUser
 } from "./lib/api";
 import type { ConnectionState, ConversationSummary, UploadedItem, User } from "./types";
+
+type WorkspaceView = "chat" | "knowledge";
 
 function connectionLabel(state: ConnectionState): string {
   // 将内部连接状态转换成侧边栏可读文本。
@@ -61,6 +65,7 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [stagedItems, setStagedItems] = useState<UploadedItem[]>([]);
   const [conversationLoading, setConversationLoading] = useState(false);
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("chat");
   const streamRef = useRef<HTMLElement | null>(null);
 
   const refreshConversations = useCallback(async () => {
@@ -126,6 +131,7 @@ export default function App() {
       const response = await createConversation();
       setConversations((previous) => [response.conversation, ...previous]);
       setSelectedConversationId(response.conversation.id);
+      setWorkspaceView("chat");
       setQuery("");
       setStagedItems([]);
     } catch (error) {
@@ -199,6 +205,7 @@ export default function App() {
       setUser(null);
       setConversations([]);
       setSelectedConversationId(null);
+      setWorkspaceView("chat");
     }
   }
 
@@ -228,6 +235,25 @@ export default function App() {
           <p>对话与执行记录已持久化</p>
         </div>
 
+        <nav className="sidebar-primary-nav" aria-label="工作区导航">
+          <button
+            className={`sidebar-nav-button ${workspaceView === "chat" ? "sidebar-nav-button--active" : ""}`}
+            onClick={() => setWorkspaceView("chat")}
+            type="button"
+          >
+            <MessageOutlined aria-hidden />
+            <span>研搜对话</span>
+          </button>
+          <button
+            className={`sidebar-nav-button ${workspaceView === "knowledge" ? "sidebar-nav-button--active" : ""}`}
+            onClick={() => setWorkspaceView("knowledge")}
+            type="button"
+          >
+            <BookOutlined aria-hidden />
+            <span>知识库</span>
+          </button>
+        </nav>
+
         <Button
           block
           className="new-chat-button"
@@ -237,52 +263,67 @@ export default function App() {
           新建研搜
         </Button>
 
-        <div className="conversation-history-heading">
-          <span className="sidebar-label">历史对话</span>
-          <strong>{conversations.length}</strong>
-        </div>
-        <div className="conversation-history-list">
-          {conversationLoading ? <Spin size="small" /> : null}
-          {!conversationLoading && conversations.length === 0 ? (
-            <div className="conversation-history-empty">点击上方按钮创建第一条对话</div>
-          ) : null}
-          {conversations.map((conversation) => (
-            <button
-              className={`conversation-history-item ${
-                selectedConversationId === conversation.id ? "conversation-history-item--active" : ""
-              }`}
-              key={conversation.id}
-              onClick={() => setSelectedConversationId(conversation.id)}
-              type="button"
-            >
-              <MessageOutlined aria-hidden />
-              <span>
-                <strong>{conversation.title}</strong>
-                <small>
-                  {formatConversationTime(conversation.last_message_at || conversation.updated_at)} · {conversation.run_count} 轮
-                </small>
-              </span>
-              <Popconfirm
-                description="删除后将不再显示这条会话"
-                onConfirm={(event) => {
-                  event?.stopPropagation();
-                  void handleDeleteConversation(conversation.id);
-                }}
-                onCancel={(event) => event?.stopPropagation()}
-                title="删除会话？"
-              >
-                <Tooltip title="删除会话">
-                  <DeleteOutlined
-                    className="conversation-delete"
-                    onClick={(event) => event.stopPropagation()}
-                  />
-                </Tooltip>
-              </Popconfirm>
-            </button>
-          ))}
-        </div>
+        {workspaceView === "chat" ? (
+          <>
+            <div className="conversation-history-heading">
+              <span className="sidebar-label">历史对话</span>
+              <strong>{conversations.length}</strong>
+            </div>
+            <div className="conversation-history-list">
+              {conversationLoading ? <Spin size="small" /> : null}
+              {!conversationLoading && conversations.length === 0 ? (
+                <div className="conversation-history-empty">点击上方按钮创建第一条对话</div>
+              ) : null}
+              {conversations.map((conversation) => (
+                <button
+                  className={`conversation-history-item ${
+                    selectedConversationId === conversation.id ? "conversation-history-item--active" : ""
+                  }`}
+                  key={conversation.id}
+                  onClick={() => {
+                    setSelectedConversationId(conversation.id);
+                    setWorkspaceView("chat");
+                  }}
+                  type="button"
+                >
+                  <MessageOutlined aria-hidden />
+                  <span>
+                    <strong>{conversation.title}</strong>
+                    <small>
+                      {formatConversationTime(conversation.last_message_at || conversation.updated_at)} · {conversation.run_count} 轮
+                    </small>
+                  </span>
+                  <Popconfirm
+                    description="删除后将不再显示这条会话"
+                    onConfirm={(event) => {
+                      event?.stopPropagation();
+                      void handleDeleteConversation(conversation.id);
+                    }}
+                    onCancel={(event) => event?.stopPropagation()}
+                    title="删除会话？"
+                  >
+                    <Tooltip title="删除会话">
+                      <DeleteOutlined
+                        className="conversation-delete"
+                        onClick={(event) => event.stopPropagation()}
+                      />
+                    </Tooltip>
+                  </Popconfirm>
+                </button>
+              ))}
+            </div>
+          </>
+        ) : (
+          <div className="sidebar-knowledge-tip">
+            <BookOutlined aria-hidden />
+            <span>
+              <strong>本地 RAG</strong>
+              <small>文档、向量和检索服务均由当前项目管理。</small>
+            </span>
+          </div>
+        )}
 
-        <div className="sidebar-status-list sidebar-status-list--compact">
+        {workspaceView === "chat" ? <div className="sidebar-status-list sidebar-status-list--compact">
           <div className={`sidebar-status ${online ? "sidebar-status--online" : "sidebar-status--warn"}`}>
             <ApiOutlined aria-hidden />
             <span>实时连接</span>
@@ -303,7 +344,7 @@ export default function App() {
             <span>异常</span>
             <strong>{session.stats.errorEvents}</strong>
           </div>
-        </div>
+        </div> : null}
 
         <div className="sidebar-account">
           <UserOutlined aria-hidden />
@@ -323,7 +364,24 @@ export default function App() {
         </div>
       </aside>
 
-      <main className="chat-main">
+      <nav className="mobile-workspace-nav" aria-label="移动端工作区导航">
+        <button
+          className={workspaceView === "chat" ? "mobile-workspace-nav--active" : ""}
+          onClick={() => setWorkspaceView("chat")}
+          type="button"
+        >
+          <MessageOutlined /> 研搜对话
+        </button>
+        <button
+          className={workspaceView === "knowledge" ? "mobile-workspace-nav--active" : ""}
+          onClick={() => setWorkspaceView("knowledge")}
+          type="button"
+        >
+          <BookOutlined /> 知识库
+        </button>
+      </nav>
+
+      {workspaceView === "knowledge" ? <KnowledgeWorkspace /> : <main className="chat-main">
         <header className="chat-topbar">
           <div>
             <span className="panel-kicker">CHAT WORKSPACE</span>
@@ -361,7 +419,7 @@ export default function App() {
           stagedItems={stagedItems}
           uploadedItems={session.uploadedItems}
         />
-      </main>
+      </main>}
     </div>
   );
 }

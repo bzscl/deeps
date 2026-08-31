@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 
 _temp_dir = tempfile.TemporaryDirectory()
@@ -100,6 +101,76 @@ class ApiTests(unittest.TestCase):
     def test_anonymous_access_is_rejected(self) -> None:
         anonymous = TestClient(app)
         self.assertEqual(401, anonymous.get("/api/conversations").status_code)
+        self.assertEqual(401, anonymous.get("/api/knowledge-bases").status_code)
+
+    def test_knowledge_base_upload_and_job_round_trip(self) -> None:
+        owner = TestClient(app)
+        stranger = TestClient(app)
+        self.register(owner, "knowledge_owner")
+        self.register(stranger, "knowledge_stranger")
+
+        created = owner.post(
+            "/api/knowledge-bases",
+            json={"name": "中英文资料", "description": "Reports"},
+        )
+        self.assertEqual(201, created.status_code, created.text)
+        knowledge_base = created.json()["knowledge_base"]
+        knowledge_base_id = knowledge_base["id"]
+        self.assertEqual(384, knowledge_base["embedding_dimension"])
+
+        self.assertEqual(
+            knowledge_base_id,
+            owner.get("/api/knowledge-bases").json()["knowledge_bases"][0]["id"],
+        )
+        self.assertEqual(
+            404,
+            stranger.get(f"/api/knowledge-bases/{knowledge_base_id}").status_code,
+        )
+
+        # Keep this API test independent from Docker TEI and Milvus. The
+        # ingestion coordinator itself has dedicated success/failure tests.
+        with patch("app.api.knowledge._run_ingestion", return_value=None):
+            uploaded = owner.post(
+                f"/api/knowledge-bases/{knowledge_base_id}/documents",
+                files={
+                    "file": (
+                        "bilingual.txt",
+                        "供应链风险\n\nSupply chain risk".encode("utf-8"),
+                        "text/plain",
+                    )
+                },
+            )
+        self.assertEqual(202, uploaded.status_code, uploaded.text)
+        payload = uploaded.json()
+        document_id = payload["document"]["id"]
+        job_id = payload["job"]["id"]
+        self.assertEqual("uploaded", payload["document"]["status"])
+        self.assertEqual("queued", payload["job"]["status"])
+
+        documents = owner.get(
+            f"/api/knowledge-bases/{knowledge_base_id}/documents"
+        )
+        self.assertEqual(document_id, documents.json()["documents"][0]["id"])
+        self.assertEqual(
+            job_id,
+            owner.get(f"/api/knowledge-ingestion-jobs/{job_id}").json()["job"]["id"],
+        )
+        self.assertEqual(
+            404,
+            stranger.get(f"/api/knowledge-ingestion-jobs/{job_id}").status_code,
+        )
+
+        duplicate = owner.post(
+            f"/api/knowledge-bases/{knowledge_base_id}/documents",
+            files={
+                "file": (
+                    "renamed.txt",
+                    "供应链风险\n\nSupply chain risk".encode("utf-8"),
+                    "text/plain",
+                )
+            },
+        )
+        self.assertEqual(409, duplicate.status_code, duplicate.text)
 
 
 if __name__ == "__main__":

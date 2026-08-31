@@ -25,6 +25,10 @@ _run_id_ctx: ContextVar[Optional[str]] = ContextVar(
     "run_id",
     default=None,
 )
+_user_id_ctx: ContextVar[Optional[str]] = ContextVar(
+    "user_id",
+    default=None,
+)
 
 
 def set_session_context(path: str) -> Token[Optional[str]]:
@@ -76,10 +80,23 @@ def get_run_context() -> Optional[str]:
     return _run_id_ctx.get()
 
 
+def set_user_context(user_id: str) -> Token[Optional[str]]:
+    """Set the authenticated user for permission-aware Agent tools."""
+
+    return _user_id_ctx.set(user_id)
+
+
+def get_user_context() -> Optional[str]:
+    """Return the authenticated user ID for the current Agent run."""
+
+    return _user_id_ctx.get()
+
+
 def reset_session_context(
     session_token: Token[Optional[str]],
     thread_token: Optional[Token[Optional[str]]] = None,
     run_token: Optional[Token[Optional[str]]] = None,
+    user_token: Optional[Token[Optional[str]]] = None,
 ) -> None:
     """
     恢复请求上下文，避免本次任务信息残留到后续请求
@@ -93,3 +110,6 @@ def reset_session_context(
     if run_token is not None:
         # run_id 也必须恢复，否则后续任务的事件可能被写入上一轮 Run。
         _run_id_ctx.reset(run_token)
+    if user_token is not None:
+        # User identity must never leak into another concurrent Agent run.
+        _user_id_ctx.reset(user_token)

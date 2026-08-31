@@ -1,0 +1,29 @@
+# Local multilingual Embedding service for DeepSearch Agents.
+#
+# Start from the repository root:
+#   docker compose -f docker/embedding/docker-compose.yaml pull
+#   docker compose -f docker/embedding/docker-compose.yaml up -d
+#
+# The model is cached in a named volume so recreating the container does not
+# download it again. Do not use `down -v` unless you intend to erase the cache.
+
+name: deepsearch-embedding
+
+services:
+  embedding:
+    container_name: deepsearch-embedding
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    command:
+      - --model-id
+      - intfloat/multilingual-e5-small
+      - --revision
+      - main
+    volumes:
+      - embedding_model_cache:/data
+    ports:
+      - "127.0.0.1:8180:80"
+    restart: unless-stopped
+
+volumes:
+  embedding_model_cache:
+    name: deepsearch-embedding-model-cache

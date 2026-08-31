@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 
 from app.agent.main_agent import run_deep_agent
+from app.api.knowledge import router as knowledge_router
 from app.api.monitor import manager
 from app.core.database import db, public_user
 from app.core.security import (
@@ -77,6 +78,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="DeepSearch Agents API", version="0.2.0", lifespan=lifespan)
+app.include_router(knowledge_router)
 # Cookie 鉴权要求前端请求携带凭证，因此 CORS 必须显式列出可信前端来源。
 app.add_middleware(
     CORSMiddleware,
@@ -394,7 +396,13 @@ async def start_run(conversation_id: str, payload: RunRequest, user: CurrentUser
     )
     # 长任务不阻塞 HTTP 响应；执行进度通过 WebSocket 推送并写入 run_events。
     task = asyncio.create_task(
-        run_deep_agent(clean_query, conversation_id, run["id"], history)
+        run_deep_agent(
+            clean_query,
+            conversation_id,
+            run["id"],
+            history,
+            user_id=user["id"],
+        )
     )
     active_tasks[conversation_id] = (run["id"], task)
     task.add_done_callback(
