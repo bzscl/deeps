@@ -21,6 +21,7 @@ from app.agent.reports import save_investment_report
 from app.agent.subagents.database_query_agent import database_query_agent
 from app.agent.subagents.knowledge_base_agent import knowledge_base_agent
 from app.agent.subagents.network_search_agent import network_search_agent
+from app.agent.trace import ToolTraceHandler
 from app.api.context import (
     reset_session_context,
     set_run_context,
@@ -117,7 +118,8 @@ async def run_deep_agent(
 
     # checkpointer 依赖 thread_id 区分会话记忆；同一 session_id 会复用同一条执行上下文
     # 每次 Run 使用独立的运行时 checkpoint；跨 Run 对话上下文从持久化消息恢复
-    config = {"configurable": {"thread_id": run_id}}
+    tool_trace = ToolTraceHandler()
+    config = {"configurable": {"thread_id": run_id}, "callbacks": [tool_trace]}
 
     # 工作环境指令是运行时动态补充的，约束模型只在当前会话目录读写文件
     path_instruction = f"""
@@ -187,12 +189,14 @@ async def run_deep_agent(
         print(f"主智能体执行结果，最终结果：{final_result[:100]}")
         monitor.report_task_result(final_result)
 
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as error:
+        await asyncio.to_thread(tool_trace.close_pending, "cancelled", error)
         await asyncio.to_thread(db.finish_run, run_id, "cancelled")
         monitor.report_task_cancelled()
         raise
     except Exception as e:
         # 异步执行异常也走 monitor，保证前端能收到明确错误事件
+        await asyncio.to_thread(tool_trace.close_pending, "error", e)
         await asyncio.to_thread(db.finish_run, run_id, "failed", str(e))
         monitor._emit("error", f"执行主智能发生异常信息：{str(e)}")
     finally:

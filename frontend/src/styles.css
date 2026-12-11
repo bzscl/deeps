@@ -1176,7 +1176,9 @@ textarea {
   background: rgba(255, 200, 87, 0.08);
 }
 
-.thinking-event--error .thinking-event-icon {
+.thinking-event--error .thinking-event-icon,
+.thinking-event--model_error .thinking-event-icon,
+.thinking-event--tool_error .thinking-event-icon {
   color: var(--red);
   border-color: rgba(255, 92, 122, 0.34);
   background: rgba(255, 92, 122, 0.1);
@@ -1208,6 +1210,27 @@ textarea {
   color: #aeefff;
   font-family: "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
   font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.thinking-event-details {
+  margin-top: 6px;
+  color: #aeefff;
+  font-size: 12px;
+}
+
+.thinking-event-details summary {
+  cursor: pointer;
+}
+
+.thinking-event-details pre {
+  max-height: 175px;
+  margin: 6px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.22);
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

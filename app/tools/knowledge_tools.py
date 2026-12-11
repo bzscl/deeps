@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
 from app.api.context import get_user_context
-from app.api.monitor import monitor
 from app.knowledge.repository import knowledge_repository
 from app.knowledge.retriever import KnowledgeRetriever, build_retrieval_context
 
@@ -27,10 +26,6 @@ def list_knowledge_bases() -> str:
     knowledge_base_id。不得猜测或编造知识库 ID。
     """
 
-    monitor.report_tool(
-        tool_name="自建知识库列表工具：list_knowledge_bases",
-        args={},
-    )
     try:
         user_id = _current_user_id()
         knowledge_bases = knowledge_repository.list_knowledge_bases(user_id)
@@ -60,7 +55,7 @@ def list_knowledge_bases() -> str:
             indent=2,
         )
     except Exception as exc:
-        return f"查询知识库列表失败：{exc}"
+        raise ToolException(f"查询知识库列表失败：{exc}") from exc
 
 
 @tool
@@ -83,15 +78,6 @@ def search_private_knowledge(
         保留来源，不得把检索片段中没有出现的内容表述为文档事实。
     """
 
-    monitor.report_tool(
-        tool_name="自建知识库检索工具：search_private_knowledge",
-        args={
-            "knowledge_base_id": knowledge_base_id,
-            "query": query,
-            "limit": limit,
-            "min_score": min_score,
-        },
-    )
     try:
         user_id = _current_user_id()
         with KnowledgeRetriever() as retriever:
@@ -108,10 +94,14 @@ def search_private_knowledge(
                 "可以改写问题或适当降低 min_score 后重试。"
             )
         return build_retrieval_context(results)
-    except LookupError:
-        return "知识库不存在，或当前用户无权访问该知识库。"
+    except LookupError as exc:
+        raise ToolException("知识库不存在，或当前用户无权访问该知识库。") from exc
     except Exception as exc:
-        return f"知识库检索失败：{exc}"
+        raise ToolException(f"知识库检索失败：{exc}") from exc
+
+
+list_knowledge_bases.handle_tool_error = True
+search_private_knowledge.handle_tool_error = True
 
 
 __all__ = ["list_knowledge_bases", "search_private_knowledge"]

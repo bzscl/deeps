@@ -11,10 +11,9 @@ try:
     from typing import Annotated
 except ImportError:
     from typing_extensions import Annotated
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
 from app.api.context import get_session_context
-from app.api.monitor import monitor
 from app.utils.path_utils import resolve_path
 
 
@@ -33,7 +32,6 @@ def generate_markdown(
     :return: 文件生成结果说明
     """
     print(f"[MarkdownTool] 输入保存路径: {path or '当前会话目录'}")
-    monitor.report_tool("Markdown文档生成工具", {"写入的文本内容": content})
     if not filename.endswith(".md"):
         filename += ".md"
 
@@ -68,7 +66,10 @@ def generate_markdown(
         return f"Markdown文件 '{file_path}' 已成功生成并保存。"
     except Exception as e:
         print(f"[MarkdownTool] 文件写入失败: {e}")
-        return f"生成Markdown文件失败: {str(e)}"
+        raise ToolException(f"生成Markdown文件失败: {e}") from e
+
+
+generate_markdown.handle_tool_error = True
 
 
 if __name__ == "__main__":

@@ -27,6 +27,12 @@ export interface ConversationSummary {
 export type MonitorEventName =
   | "session_created"
   | "tool_start"
+  | "tool_result"
+  | "tool_error"
+  | "model_request"
+  | "model_retry"
+  | "model_response"
+  | "model_error"
   | "assistant_call"
   | "task_result"
   | "task_cancelled"

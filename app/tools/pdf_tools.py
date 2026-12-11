@@ -13,12 +13,11 @@ try:
 except ImportError:
     from typing_extensions import Annotated, Optional
 
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
 from app.api.context import get_session_context
-from app.api.monitor import monitor
 from app.utils.path_utils import resolve_path
-from app.utils.word_converter import convert_md_to_pdf as convert_md_to_pdf_via_word
+from app.utils.word_converter import write_markdown_pdf
 
 
 @tool
@@ -35,8 +34,6 @@ def convert_md_to_pdf(
     :param pdf_filename: 可选 PDF 输出文件名；不传时与 Markdown 同名
     :return: 转换结果说明
     """
-    monitor.report_tool("Markdown转PDF工具")
-
     try:
         # 输入路径必须先落到当前会话目录，避免模型传入任意系统路径
         session_dir = get_session_context()
@@ -44,7 +41,7 @@ def convert_md_to_pdf(
         md_abs_path = Path(resolve_path(str(md_path), session_dir))
 
         if not md_abs_path.exists():
-            return f"错误：文件不存在 {md_abs_path}"
+            raise ToolException(f"错误：文件不存在 {md_abs_path}")
 
         # 未指定 PDF 文件名时，默认与源 Markdown 同目录同名
         if pdf_filename:
@@ -54,11 +51,17 @@ def convert_md_to_pdf(
             pdf_abs_path = md_abs_path.with_suffix(".pdf")
 
         # PDF 版式、中文字体和 Markdown 解析细节都封装在底层转换模块中
-        return convert_md_to_pdf_via_word(md_abs_path, pdf_abs_path)
+        write_markdown_pdf(md_abs_path, pdf_abs_path)
+        return f"成功转换: {pdf_abs_path}"
 
+    except ToolException:
+        raise
     except Exception as e:
         logging.error(f"转换失败: {e}", exc_info=True)
-        return f"转换失败: {str(e)}"
+        raise ToolException(f"转换失败: {e}") from e
+
+
+convert_md_to_pdf.handle_tool_error = True
 
 
 if __name__ == "__main__":

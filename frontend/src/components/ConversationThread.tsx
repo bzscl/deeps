@@ -163,12 +163,47 @@ function getThinkingDuration(
   return formatDuration(finishedAt - startedAt);
 }
 
+const traceEventLabels: Record<string, string> = {
+  tool_start: "工具调用",
+  tool_result: "工具返回",
+  tool_error: "工具失败",
+  model_request: "模型请求",
+  model_retry: "模型重试",
+  model_response: "模型响应",
+  model_error: "模型失败",
+};
+
+function CallDetails({ event }: { event: MonitorMessage }) {
+  const { duration_ms: duration, usage, attempt, status } = event.data;
+  const metrics: string[] = [];
+  if (status === "cancelled") metrics.push("已中止");
+  if (typeof duration === "number") metrics.push(`${duration.toLocaleString()} ms`);
+  if (event.event === "model_retry" && typeof attempt === "number") {
+    metrics.push(`第 ${attempt} 次尝试`);
+  }
+  if (event.event === "model_response") {
+    if (usage && typeof usage === "object" && "total_tokens" in usage &&
+        typeof usage.total_tokens === "number") {
+      metrics.push(`${usage.total_tokens.toLocaleString()} Token`);
+    } else {
+      metrics.push("服务商未返回 Token 用量");
+    }
+  }
+
+  return (
+    <details className="thinking-event-details">
+      <summary>{["调用明细", ...metrics].join(" · ")}</summary>
+      <pre>{JSON.stringify(event.data, null, 2)}</pre>
+    </details>
+  );
+}
+
 function EventIcon({ event }: { event: string }) {
   // 事件类型与图标映射保持在展示层，不影响持久化数据格式。
   if (event === "assistant_call") {
     return <BranchesOutlined aria-hidden />;
   }
-  if (event === "tool_start") {
+  if (event === "tool_start" || event === "tool_result") {
     return <ToolOutlined aria-hidden />;
   }
   if (event === "session_created") {
@@ -180,7 +215,7 @@ function EventIcon({ event }: { event: string }) {
   if (event === "task_cancelled") {
     return <StopOutlined aria-hidden />;
   }
-  if (event === "error") {
+  if (event === "error" || event === "model_error" || event === "tool_error") {
     return <CloseCircleOutlined aria-hidden />;
   }
   return <ClockCircleOutlined aria-hidden />;
@@ -225,21 +260,22 @@ function ThinkingTimeline({ events }: { events: MonitorMessage[] }) {
       {events.map((event, index) => (
         <li
           className={`thinking-event thinking-event--${event.event}`}
-          key={`${event.timestamp}-${index}`}
+          key={event.id ?? `${event.timestamp}-${index}`}
         >
           <span className="thinking-event-icon">
             <EventIcon event={event.event} />
           </span>
           <div>
             <div className="thinking-event-meta">
-              <span>{event.event}</span>
+              <span>{traceEventLabels[event.event] ?? event.event}</span>
               <time dateTime={event.timestamp}>
                 {formatTime(event.timestamp)}
               </time>
             </div>
             <p>{event.message}</p>
-            {event.event === "assistant_call" ||
-            event.event === "tool_start" ? (
+            {Object.hasOwn(traceEventLabels, event.event) && Object.keys(event.data).length > 0 ? (
+              <CallDetails event={event} />
+            ) : event.event === "assistant_call" ? (
               <code>{JSON.stringify(event.data)}</code>
             ) : null}
           </div>

@@ -9,10 +9,8 @@ execute_sql_query 用于在确认结构后执行自定义查询。
 import os
 
 from dotenv import load_dotenv
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 from mysql.connector import Error, connect
-
-from app.api.monitor import monitor
 
 load_dotenv()
 
@@ -61,7 +59,6 @@ def list_sql_tables() -> str:
     """
 
     # 埋点：工具一被调用，前端可以展示当前正在查询数据库表名
-    monitor.report_tool(tool_name="数据库表名查询工具：list_sql_tables", args={})
 
     # 加载数据库连接信息
     config = get_db_config()
@@ -89,7 +86,7 @@ def list_sql_tables() -> str:
                 table_names = [table[0] for table in tables]
                 return f"可用的表有：{', '.join(table_names)}"
     except Error as e:
-        return f"查询出现异常：{str(e)}"
+        raise ToolException(f"查询出现异常：{e}") from e
 
 
 @tool
@@ -113,12 +110,6 @@ def get_table_data(table_name) -> str:
                 1,张三,18\n
                 1,张三,18\n -> 至多查询 100 条
     """
-    # 埋点：工具二被调用，前端可以展示当前正在预览哪张表
-    monitor.report_tool(
-        tool_name="数据库表数据查询工具：get_table_data",
-        args={"table_name": table_name},
-    )
-
     # 获取数据库参数
     config = get_db_config()
 
@@ -156,7 +147,7 @@ def get_table_data(table_name) -> str:
                 data_str = "\n".join(results)
                 return f"{header_str}\n{data_str}"
     except Error as e:
-        return f"查询出现异常：{str(e)}"
+        raise ToolException(f"查询出现异常：{e}") from e
 
 
 @tool
@@ -177,11 +168,6 @@ def execute_sql_query(query) -> str:
                 1,张三,18\n
                 1,张三,18\n
     """
-    # 埋点：记录模型最终生成的 SQL，便于教学时观察是否真的落到了正确表字段上
-    monitor.report_tool(
-        tool_name="数据库表数据查询工具：execute_sql_query", args={"query": query}
-    )
-
     # 获取数据库参数
     config = get_db_config()
 
@@ -211,7 +197,12 @@ def execute_sql_query(query) -> str:
                 data_str = "\n".join(results)
                 return f"{header_str}\n{data_str}"
     except Error as e:
-        return f"查询出现异常：{str(e)}"
+        raise ToolException(f"查询出现异常：{e}") from e
+
+
+list_sql_tables.handle_tool_error = True
+get_table_data.handle_tool_error = True
+execute_sql_query.handle_tool_error = True
 
 
 if __name__ == "__main__":
