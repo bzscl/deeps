@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from itertools import groupby
 
 from app.knowledge.schemas import (
     ChunkCandidate,
@@ -75,6 +77,8 @@ class DocumentChunker:
         target_tokens: int = 300,
         max_tokens: int = 420,
         overlap_tokens: int = 50,
+        *,
+        prefer_boundaries: bool = False,
     ) -> None:
         if target_tokens <= 0:
             raise ValueError("target_tokens 必须是正整数")
@@ -88,6 +92,7 @@ class DocumentChunker:
         self.target_tokens = target_tokens
         self.max_tokens = max_tokens
         self.overlap_tokens = overlap_tokens
+        self.prefer_boundaries = prefer_boundaries
 
     @staticmethod
     def _block_map(document: ParsedDocument) -> dict[int, ParsedBlock]:
@@ -102,6 +107,7 @@ class DocumentChunker:
         end = start
         total = 0
         target_end = start
+        boundary = start
 
         while end < len(units):
             next_cost = units[end].token_cost
@@ -111,7 +117,18 @@ class DocumentChunker:
             end += 1
             if total <= self.target_tokens:
                 target_end = end
+                text = units[end - 1].text
+                if (
+                    self.prefer_boundaries
+                    and total >= self.target_tokens * 0.75
+                    and ("\n\n" in text or text in "。！？.!?；;")
+                ):
+                    boundary = end
 
+        if target_end == len(units):
+            return target_end
+        if boundary > start:
+            return boundary
         if end == start:
             # 极端情况下单个单元超过 max，至少保证向前推进。
             return start + 1
@@ -228,6 +245,46 @@ class DocumentChunker:
             )
 
         return chunks
+
+
+class ParentChildDocumentChunker(DocumentChunker):
+    """Index short children and retain page/section-bounded parents for context."""
+
+    def __init__(self) -> None:
+        super().__init__(target_tokens=180, max_tokens=240, overlap_tokens=36, prefer_boundaries=True)
+        self.parent_chunker = DocumentChunker(
+            target_tokens=720, max_tokens=850, overlap_tokens=72, prefer_boundaries=True
+        )
+
+    @staticmethod
+    def _windows(chunker: DocumentChunker, units: list[_TextUnit]) -> Iterator[tuple[int, int]]:
+        start = 0
+        while start < len(units):
+            end = chunker._choose_end(units, start)
+            yield start, end
+            start = chunker._next_start(units, start, end)
+
+    def chunk_document(self, document: ParsedDocument) -> list[ChunkCandidate]:
+        blocks = (block for block in document.blocks if block.text.strip())
+        children: list[ChunkCandidate] = []
+        parent_index = 0
+        for _, group in groupby(blocks, key=lambda block: (block.page_number, block.heading_path)):
+            units: list[_TextUnit] = []
+            for block in group:
+                if units:
+                    units.append(_TextUnit("\n\n", block.index, 0))
+                units.extend(_tokenize_block(block))
+            for start, end in self._windows(self.parent_chunker, units):
+                parent = self._build_candidate(document, units, start, end, parent_index)
+                if not parent.content:
+                    continue
+                parent_index += 1
+                parent_units = units[start:end]
+                for first, last in self._windows(self, parent_units):
+                    child = self._build_candidate(document, parent_units, first, last, len(children))
+                    if child.content:
+                        children.append(replace(child, parent=parent))
+        return children
 
 
 def chunk_document(

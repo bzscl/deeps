@@ -37,19 +37,20 @@ class FakeMilvusStore:
     def __init__(self, *, fail_insert: bool = False) -> None:
         self.fail_insert = fail_insert
         self.deleted_document_ids: list[str] = []
+        self.deleted_chunks: list[str] = []
         self.rows: list[dict[str, Any]] = []
         self.flush: bool | None = None
 
     def delete_document(self, document_id: str) -> dict[str, Any]:
         self.deleted_document_ids.append(document_id)
-        if len(self.deleted_document_ids) > 1:
-            self.rows = []
-        return {"delete_count": len(self.rows)}
+        count = len(self.rows)
+        self.rows = [row for row in self.rows if row["document_id"] != document_id]
+        return {"delete_count": count - len(self.rows)}
 
     def insert_chunks(
         self, rows: list[dict[str, Any]], flush: bool = False
     ) -> dict[str, Any]:
-        self.rows = list(rows)
+        self.rows.extend(rows)
         self.flush = flush
         if self.fail_insert:
             raise RuntimeError("simulated Milvus failure")
@@ -57,6 +58,10 @@ class FakeMilvusStore:
             "insert_count": len(rows),
             "ids": [row["chunk_id"] for row in rows],
         }
+
+    def delete_chunks(self, chunk_ids: list[str]) -> None:
+        self.deleted_chunks.extend(chunk_ids)
+        self.rows = [row for row in self.rows if row["chunk_id"] not in chunk_ids]
 
 
 class KnowledgeIngestionTests(unittest.TestCase):
@@ -190,6 +195,28 @@ class KnowledgeIngestionTests(unittest.TestCase):
         retried_job = self.repository.get_ingestion_job(error.job_id)
         self.assertEqual("completed", retried_job["status"])
         self.assertEqual(1, retried_job["retry_count"])
+
+    def test_ready_document_rebuild_keeps_previous_index_on_failure(self) -> None:
+        milvus = FakeMilvusStore()
+        service, _ = self._service(milvus)
+        owner, base, doc = self.user["id"], self.knowledge_base["id"], self.document["id"]
+        service.ingest_document(owner, base, doc)
+        original = self.repository.get_document_chunk_ids(doc)
+
+        milvus.fail_insert = True
+        with self.assertRaises(DocumentIngestionError):
+            service.ingest_document(owner, base, doc)
+        self.assertEqual("ready", self.repository.get_document(owner, base, doc)["status"])
+        self.assertEqual(original, self.repository.get_document_chunk_ids(doc))
+        self.assertEqual(set(original), {row["chunk_id"] for row in milvus.rows})
+
+        milvus.fail_insert = False
+        service.ingest_document(owner, base, doc)
+        updated = self.repository.get_document_chunk_ids(doc)
+        self.assertTrue(set(updated).isdisjoint(original))
+        self.assertEqual(set(updated), {row["chunk_id"] for row in milvus.rows})
+        self.assertGreaterEqual(set(milvus.deleted_chunks), set(original))
+        self.assertEqual([doc], milvus.deleted_document_ids)
 
     def test_wrong_owner_is_rejected_without_creating_a_job(self) -> None:
         other_user = self.database.create_user(

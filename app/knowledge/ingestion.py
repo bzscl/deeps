@@ -8,17 +8,20 @@ run :meth:`DocumentIngestionService.ingest_document` with
 
 from __future__ import annotations
 
+import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
+from uuid import uuid4
 
-from app.knowledge.chunker import DocumentChunker
+from app.knowledge.chunker import DocumentChunker, ParentChildDocumentChunker
 from app.knowledge.embeddings import EmbeddingProvider
 from app.knowledge.milvus_store import MilvusStore
 from app.knowledge.parser import parse_document
 from app.knowledge.repository import KnowledgeRepository, knowledge_repository
 from app.knowledge.schemas import ChunkCandidate, ParsedDocument
 
+logger = logging.getLogger(__name__)
 
 class EmbeddingClient(Protocol):
     """Small interface required from an embedding provider."""
@@ -39,6 +42,8 @@ class VectorStore(Protocol):
     ) -> dict[str, Any]: ...
 
     def delete_document(self, document_id: str) -> dict[str, Any]: ...
+
+    def delete_chunks(self, chunk_ids: list[str]) -> None: ...
 
 
 Parser = Callable[[str | Path], ParsedDocument]
@@ -102,7 +107,7 @@ class DocumentIngestionService:
             dimension=self.embedding_provider.dimension
         )
 
-        self.chunker = chunker or DocumentChunker()
+        self.chunker = chunker or ParentChildDocumentChunker()
         self.parser = parser
 
     def close(self) -> None:
@@ -202,6 +207,8 @@ class DocumentIngestionService:
         stage = "validation"
         active_job_id: str | None = None
         milvus_touched = False
+        staged_ids: list[str] = []
+        published = False
 
         knowledge_base = self.repository.get_knowledge_base(
             owner_user_id, knowledge_base_id
@@ -214,6 +221,7 @@ class DocumentIngestionService:
         )
         if document is None:
             raise LookupError("文档不存在或不属于当前知识库")
+        rebuilding = document["status"] == "ready"
 
         try:
             self._validate_configuration(knowledge_base)
@@ -244,19 +252,22 @@ class DocumentIngestionService:
                 raise FileNotFoundError(f"待入库文件不存在：{file_path}")
 
             stage = "parsing"
-            self.repository.update_document_status(document_id, "parsing")
+            if not rebuilding:
+                self.repository.update_document_status(document_id, "parsing")
             self._update_running_job(active_job_id, 10, stage)
             parsed_document = self.parser(file_path)
 
             stage = "chunking"
-            self.repository.update_document_status(document_id, "chunking")
+            if not rebuilding:
+                self.repository.update_document_status(document_id, "chunking")
             self._update_running_job(active_job_id, 30, stage)
             chunks = self.chunker.chunk_document(parsed_document)
             if not chunks:
                 raise ValueError("文档解析成功，但没有生成任何 Chunk")
 
             stage = "embedding"
-            self.repository.update_document_status(document_id, "embedding")
+            if not rebuilding:
+                self.repository.update_document_status(document_id, "embedding")
             self._update_running_job(active_job_id, 45, stage)
             embedding_texts = [
                 chunk.build_embedding_text(str(document["filename"]))
@@ -267,28 +278,25 @@ class DocumentIngestionService:
             self._validate_vectors(vectors, chunks, expected_dimension)
 
             stage = "indexing"
-            self.repository.update_document_status(document_id, "indexing")
             self._update_running_job(active_job_id, 80, stage)
-
-            # A retry must remove every old or partially inserted vector first.
-            # The document is not ready, so this temporary absence is invisible
-            # to retrieval callers.
-            milvus_touched = True
-            self.vector_store.delete_document(document_id)
-
-            stored_chunks = self.repository.replace_document_chunks(
-                document_id, knowledge_base_id, chunks
-            )
+            if rebuilding:
+                previous_ids = self.repository.get_document_chunk_ids(document_id)
+                staged_ids = [str(uuid4()) for _ in chunks]
+                chunk_ids = staged_ids
+            else:
+                self.repository.update_document_status(document_id, "indexing")
+                milvus_touched = True
+                self.vector_store.delete_document(document_id)
+                stored_chunks = self.repository.replace_document_chunks(document_id, knowledge_base_id, chunks)
+                chunk_ids = [row["id"] for row in stored_chunks]
             vector_rows = [
                 {
-                    "chunk_id": stored_chunk["id"],
+                    "chunk_id": chunk_id,
                     "knowledge_base_id": knowledge_base_id,
                     "document_id": document_id,
                     "embedding": list(vector),
                 }
-                for stored_chunk, vector in zip(
-                    stored_chunks, vectors, strict=True
-                )
+                for chunk_id, vector in zip(chunk_ids, vectors, strict=True)
             ]
             insert_result = self.vector_store.insert_chunks(
                 vector_rows, flush=True
@@ -307,18 +315,25 @@ class DocumentIngestionService:
                     "extension": parsed_document.extension,
                     "block_count": parsed_document.block_count,
                     "character_count": parsed_document.character_count,
+                    "chunk_layout": "parent_child" if chunks[0].parent else "flat",
                 }
             )
             token_count = sum(chunk.estimated_tokens for chunk in chunks)
-            document_ready = self.repository.update_document_status(
-                document_id,
-                "ready",
-                chunk_count=len(stored_chunks),
-                token_count=token_count,
-                metadata=metadata,
-            )
-            if not document_ready:
-                raise RuntimeError("文档状态更新为 ready 失败")
+            if rebuilding:
+                # Staged vectors become searchable only when PostgreSQL publishes their IDs.
+                self.repository.replace_document_chunks(
+                    document_id, knowledge_base_id, chunks,
+                    chunk_ids=staged_ids, ready_metadata=metadata,
+                )
+                published = True
+                self._delete_retired_vectors(previous_ids, document_id)
+            else:
+                document_ready = self.repository.update_document_status(
+                    document_id, "ready", chunk_count=len(chunks), token_count=token_count, metadata=metadata,
+                )
+                if not document_ready:
+                    raise RuntimeError("文档状态更新为 ready 失败")
+                published = True
 
             job_completed = self.repository.update_ingestion_job(
                 active_job_id, "completed", 100, "completed"
@@ -331,13 +346,15 @@ class DocumentIngestionService:
                 knowledge_base_id=knowledge_base_id,
                 document_id=document_id,
                 status="ready",
-                chunk_count=len(stored_chunks),
+                chunk_count=len(chunks),
                 token_count=token_count,
             )
 
         except Exception as exc:
             # Do not let best-effort cleanup hide the actual ingestion error.
-            if milvus_touched:
+            if staged_ids and not published:
+                self._delete_retired_vectors(staged_ids, document_id)
+            if milvus_touched and not published:
                 try:
                     self.vector_store.delete_document(document_id)
                 except Exception:
@@ -345,12 +362,13 @@ class DocumentIngestionService:
 
             error_message = f"{stage}: {exc}"[:2000]
             if active_job_id is not None:
-                try:
-                    self.repository.update_document_status(
-                        document_id, "failed", error_message=error_message
-                    )
-                except Exception:
-                    pass
+                if not rebuilding and not published:
+                    try:
+                        self.repository.update_document_status(
+                            document_id, "failed", error_message=error_message
+                        )
+                    except Exception:
+                        pass
                 try:
                     self.repository.update_ingestion_job(
                         active_job_id,
@@ -368,6 +386,12 @@ class DocumentIngestionService:
                 active_job_id,
                 str(exc),
             ) from exc
+
+    def _delete_retired_vectors(self, ids: list[str], document_id: str) -> None:
+        try:
+            self.vector_store.delete_chunks(ids)
+        except Exception:
+            logger.warning("Could not remove unpublished or retired vectors for %s", document_id, exc_info=True)
 
 
 def ingest_document(

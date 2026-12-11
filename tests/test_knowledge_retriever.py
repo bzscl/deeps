@@ -11,7 +11,8 @@ from typing import Any
 from app.core.database import Database
 from app.knowledge.repository import KnowledgeRepository
 from app.knowledge.retriever import KnowledgeRetriever, build_retrieval_context
-from app.knowledge.schemas import ChunkCandidate
+from app.knowledge.chunker import ParentChildDocumentChunker
+from app.knowledge.schemas import ChunkCandidate, ParsedBlock, ParsedDocument
 
 
 class FakeQueryEmbeddings:
@@ -173,6 +174,35 @@ class KnowledgeRetrieverTests(unittest.TestCase):
         self.assertEqual([self.chunks[0]["id"]], [row["chunk_id"] for row in results])
         self.assertEqual(["风险因素"], results[0]["heading_path"])
         self.assertIn("citation", results[0])
+
+    def test_hybrid_merges_channels_preserves_child_citation_and_expands_parent(self) -> None:
+        parsed = ParsedDocument(Path("risk-report.pdf"), "risk-report.pdf", ".pdf", [
+            ParsedBlock(0, "供应集中风险与替代安排。" * 35, "paragraph", page_number=3),
+            ParsedBlock(1, "ABMM518 is the exact control ID. " * 18 + "Expanded explanation.",
+                        "paragraph", page_number=4),
+        ])
+        chunks = ParentChildDocumentChunker().chunk_document(parsed)
+        self.assertGreater(len(chunks), 2)
+        self.assertTrue(all(chunk.page_start == chunk.page_end == chunk.parent.page_start for chunk in chunks))
+        self.assertTrue(all(chunk.content in chunk.parent.content for chunk in chunks))
+        stored = self.repository.replace_document_chunks(self.document["id"], self.knowledge_base["id"], chunks)
+        dense_ids = [chunk["id"] for chunk in stored if chunk["page_start"] == 3]
+        retriever, _, _ = self._retriever([{"chunk_id": chunk_id, "score": 0.9} for chunk_id in dense_ids])
+        results = retriever.retrieve(self.owner["id"], self.knowledge_base["id"], "ABMM518", min_score=0.65)
+        self.assertEqual({3, 4}, {result.page_start for result in results})
+        self.assertEqual(len(results), len({result.parent_id for result in results}))
+        sparse_only = next(result for result in results if result.page_start == 4)
+        self.assertIsNone(sparse_only.score)
+        self.assertGreater(sparse_only.bm25_score, 0)
+        self.assertIn("第 4 页", sparse_only.citation)
+        self.assertIn("Expanded explanation.", build_retrieval_context(results))
+        self.assertEqual([], self.repository.search_bm25(
+            self.other_user["id"], self.knowledge_base["id"], ["abmm518"], 8,
+        ))
+        self.repository.update_document_status(self.document["id"], "indexing")
+        self.assertEqual([], self.repository.search_bm25(
+            self.owner["id"], self.knowledge_base["id"], ["abmm518"], 8,
+        ))
 
     def test_wrong_owner_is_rejected_before_external_calls(self) -> None:
         retriever, embeddings, vector_store = self._retriever(

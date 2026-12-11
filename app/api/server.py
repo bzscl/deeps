@@ -39,6 +39,7 @@ from app.core.security import (
     hash_session_token,
     verify_password,
 )
+from app.knowledge.repository import knowledge_repository
 
 
 # 认证与上传限制集中从环境变量读取，便于本地和生产环境使用不同策略。
@@ -68,9 +69,12 @@ async def lifespan(_app: FastAPI):
     """应用启动时建表、恢复中断任务，并把 WebSocket 管理器绑定到当前事件循环。"""
     await asyncio.to_thread(db.initialize)
     recovered = await asyncio.to_thread(db.recover_interrupted_runs)
+    recovered_ingestions = await asyncio.to_thread(knowledge_repository.recover_interrupted_ingestions)
     loop = asyncio.get_running_loop()
     manager.set_loop(loop)
     print(f"[Server] database ready; interrupted runs recovered: {recovered}")
+    if recovered_ingestions:
+        print(f"[Server] interrupted knowledge ingestions recovered: {recovered_ingestions}")
     try:
         yield
     finally:

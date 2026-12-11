@@ -125,6 +125,38 @@ knowledge_chunks = Table(
 )
 
 
+knowledge_parent_chunks = Table(
+    "knowledge_parent_chunks",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("document_id", ForeignKey("knowledge_documents.id", ondelete="CASCADE"), nullable=False),
+    Column("parent_index", Integer, nullable=False),
+    Column("content", Text, nullable=False),
+    Column("page_start", Integer),
+    Column("page_end", Integer),
+    Column("estimated_tokens", Integer, nullable=False),
+    UniqueConstraint("document_id", "parent_index", name="uq_knowledge_parent_index"),
+)
+
+knowledge_chunk_contexts = Table(
+    "knowledge_chunk_contexts",
+    metadata,
+    Column("chunk_id", ForeignKey("knowledge_chunks.id", ondelete="CASCADE"), primary_key=True),
+    Column("parent_id", ForeignKey("knowledge_parent_chunks.id", ondelete="CASCADE"), nullable=False),
+    Column("term_count", Integer, nullable=False),
+)
+
+knowledge_chunk_terms = Table(
+    "knowledge_chunk_terms",
+    metadata,
+    Column("knowledge_base_id", ForeignKey("knowledge_bases.id", ondelete="CASCADE"), primary_key=True),
+    Column("term", String(80), primary_key=True),
+    Column("chunk_id", ForeignKey("knowledge_chunk_contexts.chunk_id", ondelete="CASCADE"), primary_key=True),
+    Column("frequency", Integer, nullable=False),
+)
+Index("idx_knowledge_chunk_terms_child", knowledge_chunk_terms.c.chunk_id)
+
+
 knowledge_ingestion_jobs = Table(
     "knowledge_ingestion_jobs",
     metadata,

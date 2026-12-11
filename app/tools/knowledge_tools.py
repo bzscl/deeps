@@ -71,10 +71,10 @@ def search_private_knowledge(
         knowledge_base_id: 必须来自 list_knowledge_bases 的知识库 ID。
         query: 围绕用户需求编写的完整语义检索问题，中英文均可。
         limit: 返回的最大片段数，建议 3 到 12。
-        min_score: COSINE 相似度下限，结果过少时可适当降低。
+        min_score: 向量通道的 COSINE 相似度下限，BM25 按关键词匹配独立召回。
 
     Returns:
-        包含来源文件、页码、章节、相似度和原始文档片段的文本。回答时必须
+        包含来源文件、页码、章节、检索得分和父块上下文的文本。回答时必须
         保留来源，不得把检索片段中没有出现的内容表述为文档事实。
     """
 
@@ -90,7 +90,7 @@ def search_private_knowledge(
             )
         if not results:
             return (
-                "没有检索到满足相似度要求的文档片段。"
+                "没有检索到相关的文档片段。"
                 "可以改写问题或适当降低 min_score 后重试。"
             )
         return build_retrieval_context(results)

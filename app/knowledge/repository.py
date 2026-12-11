@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections import Counter
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Sequence
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, true, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from app.core.database import Database, db, utc_now
+from app.knowledge.lexical import lexical_terms
 from app.knowledge.models import (
     DOCUMENT_STATUSES,
     INGESTION_JOB_STATUSES,
     knowledge_bases,
+    knowledge_chunk_contexts,
+    knowledge_chunk_terms,
     knowledge_chunks,
     knowledge_documents,
     knowledge_ingestion_jobs,
+    knowledge_parent_chunks,
 )
 from app.knowledge.schemas import ChunkCandidate
 
@@ -25,6 +30,10 @@ from app.knowledge.schemas import ChunkCandidate
 _TERMINAL_JOB_STATUSES = frozenset(
     {"completed", "failed", "cancelled", "interrupted"}
 )
+
+
+class IngestionAlreadyActive(RuntimeError):
+    """A document already has an ingestion job in progress."""
 
 
 def _new_id() -> str:
@@ -409,6 +418,7 @@ class KnowledgeRepository:
             # A deleted document may still have historical chunks. Remove
             # them before reopening the row so a failed re-ingestion cannot
             # expose stale content if the document later becomes ready.
+            self._remove_chunk_contexts(connection, document_id)
             connection.execute(
                 delete(knowledge_chunks).where(
                     knowledge_chunks.c.document_id == document_id
@@ -513,11 +523,56 @@ class KnowledgeRepository:
         return result.rowcount == 1
 
     # Chunks --------------------------------------------------------------
+    @staticmethod
+    def _write_chunk_contexts(
+        connection: Connection,
+        chunks: Sequence[ChunkCandidate],
+        rows: Sequence[dict[str, Any]],
+    ) -> None:
+        parents: dict[int, dict[str, Any]] = {}
+        contexts = []
+        postings = []
+        for chunk, row in zip(chunks, rows, strict=True):
+            parent = chunk.parent
+            if parent is None:
+                continue
+            if parent.index not in parents:
+                parents[parent.index] = {
+                    "id": _new_id(), "document_id": row["document_id"],
+                    "parent_index": parent.index, "content": parent.content,
+                    "page_start": parent.page_start, "page_end": parent.page_end,
+                    "estimated_tokens": parent.estimated_tokens,
+                }
+            terms = Counter(lexical_terms(chunk.content))
+            contexts.append({
+                "chunk_id": row["id"], "parent_id": parents[parent.index]["id"],
+                "term_count": terms.total(),
+            })
+            postings.extend({
+                "knowledge_base_id": row["knowledge_base_id"], "term": term,
+                "chunk_id": row["id"], "frequency": frequency,
+            } for term, frequency in terms.items())
+        if parents:
+            connection.execute(insert(knowledge_parent_chunks), list(parents.values()))
+            connection.execute(insert(knowledge_chunk_contexts), contexts)
+        for offset in range(0, len(postings), 2000):
+            connection.execute(insert(knowledge_chunk_terms), postings[offset:offset + 2000])
+
+    @staticmethod
+    def _remove_chunk_contexts(connection: Connection, document_id: str) -> None:
+        old_chunks = select(knowledge_chunks.c.id).where(knowledge_chunks.c.document_id == document_id)
+        connection.execute(delete(knowledge_chunk_terms).where(knowledge_chunk_terms.c.chunk_id.in_(old_chunks)))
+        connection.execute(delete(knowledge_chunk_contexts).where(knowledge_chunk_contexts.c.chunk_id.in_(old_chunks)))
+        connection.execute(delete(knowledge_parent_chunks).where(knowledge_parent_chunks.c.document_id == document_id))
+
     def replace_document_chunks(
         self,
         document_id: str,
         knowledge_base_id: str,
         chunks: Sequence[ChunkCandidate],
+        *,
+        chunk_ids: Sequence[str] | None = None,
+        ready_metadata: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Replace every PostgreSQL chunk for a document in one transaction."""
 
@@ -526,11 +581,15 @@ class KnowledgeRepository:
             raise ValueError("同一文档中的 chunk.index 不能重复")
         if any(not chunk.content.strip() for chunk in chunks):
             raise ValueError("Chunk 正文不能为空")
+        if chunk_ids is None:
+            chunk_ids = [_new_id() for _ in chunks]
+        elif len(chunk_ids) != len(chunks) or len(set(chunk_ids)) != len(chunks):
+            raise ValueError("Chunk ID 必须与分块一一对应")
 
         now = utc_now()
         rows = [
             {
-                "id": _new_id(),
+                "id": chunk_id,
                 "knowledge_base_id": knowledge_base_id,
                 "document_id": document_id,
                 "chunk_index": chunk.index,
@@ -545,24 +604,34 @@ class KnowledgeRepository:
                 "estimated_tokens": chunk.estimated_tokens,
                 "created_at": now,
             }
-            for chunk in chunks
+            for chunk_id, chunk in zip(chunk_ids, chunks, strict=True)
         ]
 
         with self.database.engine.begin() as connection:
             document = (
                 connection.execute(
-                    select(knowledge_documents.c.id).where(
+                    select(knowledge_documents.c.status).where(
                         knowledge_documents.c.id == document_id,
                         knowledge_documents.c.knowledge_base_id == knowledge_base_id,
                         knowledge_documents.c.status != "deleted",
-                    )
+                    ).with_for_update()
                 )
                 .mappings()
                 .first()
             )
             if document is None:
                 raise LookupError("文档不存在，或文档与知识库不匹配")
+            if ready_metadata is not None and document["status"] != "ready":
+                raise RuntimeError("文档已退出可检索状态，无法替换索引")
 
+            self._remove_chunk_contexts(connection, document_id)
+            update_values = dict(
+                chunk_count=len(rows),
+                token_count=sum(chunk.estimated_tokens for chunk in chunks),
+                updated_at=now,
+            )
+            if ready_metadata is not None:
+                update_values.update(metadata_json=dict(ready_metadata), error_message=None)
             connection.execute(
                 delete(knowledge_chunks).where(
                     knowledge_chunks.c.document_id == document_id
@@ -570,19 +639,71 @@ class KnowledgeRepository:
             )
             if rows:
                 connection.execute(insert(knowledge_chunks), rows)
+                self._write_chunk_contexts(connection, chunks, rows)
             connection.execute(
                 update(knowledge_documents)
                 .where(knowledge_documents.c.id == document_id)
-                .values(
-                    chunk_count=len(rows),
-                    token_count=sum(chunk.estimated_tokens for chunk in chunks),
-                    updated_at=now,
-                )
+                .values(**update_values)
             )
 
         return [
             {key: _public_value(value) for key, value in row.items()} for row in rows
         ]
+
+    def get_document_chunk_ids(self, document_id: str) -> list[str]:
+        with self.database.engine.connect() as connection:
+            return list(connection.scalars(select(knowledge_chunks.c.id).where(
+                knowledge_chunks.c.document_id == document_id,
+            )))
+
+    @staticmethod
+    def _ready_lexical_chunks(owner_user_id: str, knowledge_base_id: str):
+        return (
+            select(knowledge_chunk_contexts.c.chunk_id, knowledge_chunk_contexts.c.term_count)
+            .select_from(knowledge_chunk_contexts.join(knowledge_chunks).join(
+                knowledge_documents, knowledge_chunks.c.document_id == knowledge_documents.c.id,
+            ).join(knowledge_bases, knowledge_chunks.c.knowledge_base_id == knowledge_bases.c.id))
+            .where(
+                knowledge_chunks.c.knowledge_base_id == knowledge_base_id,
+                knowledge_documents.c.status == "ready",
+                knowledge_bases.c.owner_user_id == owner_user_id,
+                knowledge_bases.c.status == "active",
+            )
+        )
+
+    def has_parent_chunks(self, owner_user_id: str, knowledge_base_id: str) -> bool:
+        with self.database.engine.connect() as connection:
+            return connection.execute(
+                self._ready_lexical_chunks(owner_user_id, knowledge_base_id).limit(1)
+            ).first() is not None
+
+    def search_bm25(
+        self, owner_user_id: str, knowledge_base_id: str, terms: Sequence[str], limit: int,
+    ) -> list[dict[str, Any]]:
+        """Rank the ready child corpus using its current lengths and document frequencies."""
+        if not terms:
+            return []
+        ready = self._ready_lexical_chunks(owner_user_id, knowledge_base_id).cte("ready_children")
+        stats = select(
+            func.count().label("corpus_size"), func.avg(ready.c.term_count).label("avg_length"),
+        ).select_from(ready).cte("corpus_stats")
+        postings = select(
+            knowledge_chunk_terms.c.chunk_id,
+            knowledge_chunk_terms.c.frequency,
+            ready.c.term_count,
+            func.count().over(partition_by=knowledge_chunk_terms.c.term).label("df"),
+        ).join(ready, ready.c.chunk_id == knowledge_chunk_terms.c.chunk_id).where(
+            knowledge_chunk_terms.c.knowledge_base_id == knowledge_base_id,
+            knowledge_chunk_terms.c.term.in_(terms),
+        ).cte("query_postings")
+        idf = func.ln(1 + (stats.c.corpus_size - postings.c.df + 0.5) / (postings.c.df + 0.5))
+        norm = 1.2 * (0.25 + 0.75 * postings.c.term_count / func.nullif(stats.c.avg_length, 0))
+        score = func.sum(idf * postings.c.frequency * 2.2 / (postings.c.frequency + norm)).label("score")
+        statement = select(postings.c.chunk_id, score, func.count().label("matched_terms")).select_from(
+            postings.join(stats, true())
+        ).group_by(postings.c.chunk_id).order_by(score.desc(), postings.c.chunk_id).limit(limit)
+        with self.database.engine.connect() as connection:
+            return _rows_dict(connection.execute(statement).mappings())
 
     def get_chunks_by_ids(
         self,
@@ -601,6 +722,10 @@ class KnowledgeRepository:
                 knowledge_documents.c.filename,
                 knowledge_documents.c.mime_type,
                 knowledge_documents.c.metadata_json.label("document_metadata"),
+                knowledge_parent_chunks.c.id.label("parent_id"),
+                knowledge_parent_chunks.c.content.label("parent_content"),
+                knowledge_parent_chunks.c.page_start.label("parent_page_start"),
+                knowledge_parent_chunks.c.page_end.label("parent_page_end"),
             )
             .select_from(
                 knowledge_chunks.join(
@@ -609,6 +734,13 @@ class KnowledgeRepository:
                 ).join(
                     knowledge_bases,
                     knowledge_bases.c.id == knowledge_chunks.c.knowledge_base_id,
+                ).outerjoin(
+                    knowledge_chunk_contexts,
+                    knowledge_chunk_contexts.c.chunk_id == knowledge_chunks.c.id,
+                ).outerjoin(
+                    knowledge_parent_chunks,
+                    (knowledge_parent_chunks.c.id == knowledge_chunk_contexts.c.parent_id)
+                    & (knowledge_parent_chunks.c.document_id == knowledge_chunks.c.document_id),
                 )
             )
             .where(
@@ -625,6 +757,23 @@ class KnowledgeRepository:
         return [by_id[chunk_id] for chunk_id in chunk_ids if chunk_id in by_id]
 
     # Ingestion jobs ------------------------------------------------------
+    def recover_interrupted_ingestions(self) -> int:
+        now = utc_now()
+        error_message = "服务重启时入库任务仍未完成，可重新提交。"
+        with self.database.engine.begin() as connection:
+            interrupted = connection.execute(
+                update(knowledge_ingestion_jobs)
+                .where(knowledge_ingestion_jobs.c.status.in_(("queued", "running")))
+                .values(status="interrupted", updated_at=now, finished_at=now, error_message=error_message)
+                .returning(knowledge_ingestion_jobs.c.document_id)
+            ).scalars().all()
+            if interrupted:
+                connection.execute(update(knowledge_documents).where(
+                    knowledge_documents.c.id.in_(interrupted),
+                    knowledge_documents.c.status.in_(("uploaded", "parsing", "chunking", "embedding", "indexing")),
+                ).values(status="failed", updated_at=now, error_message=error_message))
+        return len(interrupted)
+
     def create_ingestion_job(self, document_id: str) -> dict[str, Any]:
         now = utc_now()
         job_id = _new_id()
@@ -633,10 +782,16 @@ class KnowledgeRepository:
                 select(knowledge_documents.c.id).where(
                     knowledge_documents.c.id == document_id,
                     knowledge_documents.c.status != "deleted",
-                )
+                ).with_for_update()
             ).first()
             if document is None:
                 raise LookupError("文档不存在")
+            active_job = connection.execute(select(knowledge_ingestion_jobs.c.id).where(
+                knowledge_ingestion_jobs.c.document_id == document_id,
+                knowledge_ingestion_jobs.c.status.in_(("queued", "running")),
+            ).limit(1)).first()
+            if active_job is not None:
+                raise IngestionAlreadyActive("该文档已有入库任务正在处理")
             connection.execute(
                 insert(knowledge_ingestion_jobs).values(
                     id=job_id,

@@ -28,7 +28,7 @@ from app.knowledge.ingestion import (
     DocumentIngestionService,
 )
 from app.knowledge.milvus_store import MilvusStore
-from app.knowledge.repository import knowledge_repository
+from app.knowledge.repository import IngestionAlreadyActive, knowledge_repository
 from app.knowledge.retriever import KnowledgeRetriever, build_retrieval_context
 from app.knowledge.storage import (
     DocumentStorageError,
@@ -168,9 +168,11 @@ def _run_ingestion(
         )
         error_message = "后台入库任务启动失败"
         try:
-            knowledge_repository.update_document_status(
-                document_id, "failed", error_message=error_message
-            )
+            document = knowledge_repository.get_document(owner_user_id, knowledge_base_id, document_id)
+            if document and document["status"] != "ready":
+                knowledge_repository.update_document_status(
+                    document_id, "failed", error_message=error_message
+                )
             knowledge_repository.update_ingestion_job(
                 job_id,
                 "failed",
@@ -469,14 +471,15 @@ async def retry_document_ingestion(
     document = await asyncio.to_thread(
         _document_or_404, user["id"], knowledge_base_id, document_id
     )
-    if document["status"] not in {"uploaded", "failed"}:
+    if document["status"] not in {"uploaded", "failed", "ready"}:
         raise HTTPException(
             status_code=409,
             detail=f"状态为 {document['status']} 的文档不能重新入库",
         )
-    job = await asyncio.to_thread(
-        knowledge_repository.create_ingestion_job, document_id
-    )
+    try:
+        job = await asyncio.to_thread(knowledge_repository.create_ingestion_job, document_id)
+    except IngestionAlreadyActive as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     background_tasks.add_task(
         _run_ingestion,
         user["id"],

@@ -173,6 +173,9 @@ def _parse_pdf(
                 f"PDF 第 {page_number} 页解析失败"
             ) from exc
 
+        # Malformed PDF text layers can emit NULs and lone UTF-16 surrogates.
+        # PostgreSQL rejects NULs, and the embedding API needs valid Unicode.
+        text = re.sub(r"[\ud800-\udfff]", "\ufffd", text.replace("\x00", ""))
         _append_block(
             blocks=blocks,
             text=text,

@@ -184,7 +184,7 @@ export interface KnowledgeUploadResponse {
   job: IngestionJob;
 }
 
-/** Milvus 排序后、由 PostgreSQL 恢复正文的检索结果。 */
+/** 子块命中、排名分数及用于生成的父块上下文。 */
 export interface KnowledgeSearchResult {
   chunk_id: string;
   knowledge_base_id: string;
@@ -200,7 +200,11 @@ export interface KnowledgeSearchResult {
   source_block_indices: number[];
   estimated_tokens: number;
   document_metadata: Record<string, unknown>;
-  score: number;
+  score: number | null;
+  bm25_score?: number | null;
+  fusion_score?: number | null;
+  parent_id?: string | null;
+  parent_content?: string | null;
   citation: string;
 }
 

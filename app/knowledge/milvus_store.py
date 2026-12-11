@@ -310,7 +310,7 @@ class MilvusStore:
             search_params={
                 "metric_type": "COSINE",
                 "params": {
-                    "ef": 64,
+                    "ef": max(64, limit),
                 },
             },
             # 保证本次搜索可以读取调用前已经完成的写入。
@@ -365,6 +365,15 @@ class MilvusStore:
                 f'== "{safe_document_id}"'
             ),
         )
+
+    def delete_chunks(self, chunk_ids: list[str]) -> None:
+        """Remove only retired or unpublished vectors during a ready-index swap."""
+        if not chunk_ids:
+            return
+        self.initialize()
+        for offset in range(0, len(chunk_ids), 500):
+            ids = [self._validate_filter_value(value, "chunk_id") for value in chunk_ids[offset:offset + 500]]
+            self.client.delete(collection_name=self.collection_name, ids=ids)
 
     def delete_knowledge_base(
         self,

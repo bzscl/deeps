@@ -66,6 +66,7 @@ class ChunkCandidate:
     heading_path: tuple[str, ...]
     source_block_indices: tuple[int, ...]
     estimated_tokens: int
+    parent: ChunkCandidate | None = None
 
     def build_embedding_text(
         self,

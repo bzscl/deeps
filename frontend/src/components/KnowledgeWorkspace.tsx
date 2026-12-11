@@ -328,7 +328,7 @@ export function KnowledgeWorkspace() {
       setDocuments((current) => [response.document, ...current]);
       setJobs((current) => ({ ...current, [response.job.id]: response.job }));
       setFileList([]);
-      message.success("文件已上传，后台正在构建向量索引");
+      message.success("文件已上传，后台正在构建知识库索引");
     } catch (error) {
       message.error(error instanceof Error ? error.message : "上传失败");
     } finally {
@@ -343,7 +343,7 @@ export function KnowledgeWorkspace() {
       const response = await retryKnowledgeDocument(selectedKnowledgeBaseId, document.id);
       setDocuments((current) => current.map((item) => item.id === document.id ? response.document : item));
       setJobs((current) => ({ ...current, [response.job.id]: response.job }));
-      message.success("已重新提交入库任务");
+      message.success(document.status === "ready" ? "已提交索引重建任务" : "已重新提交入库任务");
     } catch (error) {
       message.error(error instanceof Error ? error.message : "重试失败");
     } finally {
@@ -399,7 +399,7 @@ export function KnowledgeWorkspace() {
         <div>
           <span className="panel-kicker">KNOWLEDGE WORKSPACE</span>
           <h2>私有知识库</h2>
-          <p>上传文档、跟踪向量入库进度，并直接验证中英文语义检索效果。</p>
+          <p>上传文档、跟踪入库进度，并查看向量与关键词混合检索的命中文档。</p>
         </div>
         <Button icon={<ReloadOutlined />} onClick={() => void refreshKnowledgeBases()} loading={baseLoading}>
           刷新
@@ -499,7 +499,7 @@ export function KnowledgeWorkspace() {
                 <div className="knowledge-panel-heading">
                   <div>
                     <span className="panel-kicker">INGESTION</span>
-                    <h3>上传并构建向量索引</h3>
+                    <h3>上传并构建检索索引</h3>
                   </div>
                   <CloudUploadOutlined className="knowledge-heading-icon" />
                 </div>
@@ -556,7 +556,8 @@ export function KnowledgeWorkspace() {
                   {documents.map((document) => {
                     const job = latestJobForDocument(jobs, document.id);
                     const progress = job?.progress ?? (document.status === "ready" ? 100 : 0);
-                    const active = ACTIVE_DOCUMENT_STATUSES.has(document.status);
+                    const active = ACTIVE_DOCUMENT_STATUSES.has(document.status) ||
+                      job?.status === "queued" || job?.status === "running";
                     return (
                       <article className="knowledge-document-card" key={document.id}>
                         <div className="knowledge-document-icon"><FileTextOutlined /></div>
@@ -594,10 +595,11 @@ export function KnowledgeWorkspace() {
                           ) : null}
                         </div>
                         <div className="knowledge-document-actions">
-                          {document.status === "failed" || document.status === "uploaded" ? (
-                            <Tooltip title="重新执行入库流水线">
+                          {!active && (document.status === "failed" || document.status === "uploaded" ||
+                            document.status === "ready") ? (
+                            <Tooltip title={document.status === "ready" ? "重建检索索引" : "重新执行入库流水线"}>
                               <Button
-                                aria-label={`重试 ${document.filename}`}
+                                aria-label={`重新入库 ${document.filename}`}
                                 icon={<ReloadOutlined />}
                                 loading={retryingDocumentId === document.id}
                                 onClick={() => void handleRetry(document)}
@@ -625,7 +627,7 @@ export function KnowledgeWorkspace() {
                 <div className="knowledge-panel-heading">
                   <div>
                     <span className="panel-kicker">RETRIEVAL TEST</span>
-                    <h3>测试语义检索</h3>
+                    <h3>测试混合检索</h3>
                   </div>
                   <FileSearchOutlined className="knowledge-heading-icon" />
                 </div>
@@ -647,7 +649,7 @@ export function KnowledgeWorkspace() {
                     <InputNumber min={1} max={100} onChange={(value) => setSearchLimit(value || 8)} value={searchLimit} />
                   </label>
                   <label>
-                    <span>最低分数</span>
+                    <span>向量相似度下限</span>
                     <InputNumber
                       min={-1}
                       max={1}
@@ -678,19 +680,29 @@ export function KnowledgeWorkspace() {
                       <span>问题：{searchResponse.query}</span>
                     </div>
                     {searchResponse.results.length === 0 ? (
-                      <Empty description="没有结果达到当前最低分数" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+                      <Empty description="没有检索到相关片段" image={Empty.PRESENTED_IMAGE_SIMPLE} />
                     ) : null}
                     {searchResponse.results.map((result, index) => (
                       <article className="knowledge-result-card" key={result.chunk_id}>
                         <div className="knowledge-result-source">
                           <span>#{index + 1}</span>
                           <strong>{result.citation || result.filename}</strong>
-                          <Tag color="cyan">score {result.score.toFixed(4)}</Tag>
+                          {typeof result.fusion_score === "number" ? (
+                            <Tag color="cyan">RRF {result.fusion_score.toFixed(4)}</Tag>
+                          ) : typeof result.score === "number" ? (
+                            <Tag color="cyan">余弦 {result.score.toFixed(4)}</Tag>
+                          ) : null}
                         </div>
                         {result.heading_path.length ? (
                           <small className="knowledge-heading-path">{result.heading_path.join(" / ")}</small>
                         ) : null}
                         <p>{result.content}</p>
+                        {result.parent_content && result.parent_content !== result.content ? (
+                          <details className="knowledge-context-preview">
+                            <summary>查看父块上下文</summary>
+                            <pre>{result.parent_content}</pre>
+                          </details>
+                        ) : null}
                       </article>
                     ))}
                     {searchResponse.context ? (

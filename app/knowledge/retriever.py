@@ -1,12 +1,14 @@
-"""Dense retrieval over local TEI embeddings, Milvus and PostgreSQL."""
+"""Milvus vector and PostgreSQL BM25 retrieval over authorized child chunks."""
 
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol, Sequence
 
 from app.knowledge.embeddings import EmbeddingProvider
+from app.knowledge.lexical import fuse_ranks, lexical_terms
 from app.knowledge.milvus_store import MilvusStore
 from app.knowledge.repository import KnowledgeRepository, knowledge_repository
 
@@ -47,7 +49,11 @@ class RetrievedChunk:
     source_block_indices: tuple[int, ...]
     estimated_tokens: int
     document_metadata: dict[str, Any]
-    score: float
+    score: float | None
+    bm25_score: float | None = None
+    fusion_score: float | None = None
+    parent_id: str | None = None
+    parent_content: str | None = None
 
     @property
     def citation(self) -> str:
@@ -74,10 +80,8 @@ class RetrievedChunk:
 class KnowledgeRetriever:
     """Retrieve only chunks the current user may read.
 
-    Milvus chooses candidate IDs and ranking. PostgreSQL remains authoritative
-    for ownership, document readiness and source content. Stale Milvus IDs are
-    silently skipped because they cannot be restored from an accessible ready
-    document.
+    PostgreSQL checks ownership and readiness for both channels and restores
+    the child citation and its parent context after fusion.
     """
 
     def __init__(
@@ -85,8 +89,11 @@ class KnowledgeRetriever:
         repository: KnowledgeRepository | None = None,
         embedding_provider: QueryEmbeddingClient | None = None,
         vector_store: SearchVectorStore | None = None,
+        *,
+        hybrid: bool = True,
     ) -> None:
         self.repository = repository or knowledge_repository
+        self.hybrid = hybrid
 
         self._owns_embedding_provider = embedding_provider is None
         self.embedding_provider = embedding_provider or EmbeddingProvider()
@@ -171,7 +178,8 @@ class KnowledgeRetriever:
 
     @staticmethod
     def _to_retrieved_chunk(
-        row: dict[str, Any], score: float
+        row: dict[str, Any], score: float | None,
+        bm25_score: float | None = None, fusion_score: float | None = None,
     ) -> RetrievedChunk:
         metadata = row.get("document_metadata")
         if not isinstance(metadata, dict):
@@ -207,7 +215,56 @@ class KnowledgeRetriever:
             estimated_tokens=int(row["estimated_tokens"]),
             document_metadata=dict(metadata),
             score=score,
+            bm25_score=bm25_score,
+            fusion_score=fusion_score,
+            parent_id=row.get("parent_id"),
+            parent_content=row.get("parent_content"),
         )
+
+    def _search_dense(
+        self, knowledge_base_id: str, query: str, limit: int, min_score: float | None,
+    ) -> tuple[list[str], dict[str, float]]:
+        query_vector = self.embedding_provider.embed_query(query)
+        if len(query_vector) != self.embedding_provider.dimension:
+            raise RuntimeError(
+                f"查询向量维度错误：期望={self.embedding_provider.dimension}，实际={len(query_vector)}"
+            )
+        hits = self.vector_store.search(knowledge_base_id, query_vector, limit=limit)
+        return self._normalize_hits(hits, min_score)
+
+    def _retrieve_hybrid(
+        self, owner: str, base: str, query: str, limit: int, min_score: float | None,
+    ) -> list[RetrievedChunk]:
+        terms = list(dict.fromkeys(lexical_terms(query)))[:120]
+        pool_size = max(32, limit * 4)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            sparse_future = executor.submit(self.repository.search_bm25, owner, base, terms, pool_size)
+            dense_ids, dense_scores = self._search_dense(base, query, pool_size, min_score)
+            sparse_hits = sparse_future.result()
+
+        # Avoid sparse-only matches driven by a lone common word in a long query.
+        min_matches = max(1, min(3, math.ceil(len(terms) * 0.18)))
+        sparse_hits = [hit for hit in sparse_hits if hit["matched_terms"] >= min_matches]
+        sparse_scores = {hit["chunk_id"]: float(hit["score"]) for hit in sparse_hits}
+        coverage = max((hit["matched_terms"] / len(terms) for hit in sparse_hits[:3]), default=0.0)
+        fused = fuse_ranks(query, dense_ids, list(sparse_scores), coverage)
+        ranked_ids = sorted(fused, key=fused.__getitem__, reverse=True)
+        rows = self.repository.get_chunks_by_ids(owner, base, ranked_ids)
+
+        seen_contexts: set[str] = set()
+        results = []
+        for row in rows:
+            chunk_id = str(row["id"])
+            context_key = row.get("parent_id") or chunk_id
+            if context_key in seen_contexts:
+                continue
+            seen_contexts.add(context_key)
+            results.append(self._to_retrieved_chunk(
+                row, dense_scores.get(chunk_id), sparse_scores.get(chunk_id), fused[chunk_id],
+            ))
+            if len(results) == limit:
+                break
+        return results
 
     def retrieve(
         self,
@@ -218,7 +275,7 @@ class KnowledgeRetriever:
         limit: int = 8,
         min_score: float | None = None,
     ) -> list[RetrievedChunk]:
-        """Embed a query, search Milvus and restore authorized chunk content."""
+        """Search the current index layout and restore authorized results with citations."""
 
         if not isinstance(query, str):
             raise TypeError("query 必须是字符串")
@@ -245,20 +302,10 @@ class KnowledgeRetriever:
             raise LookupError("知识库不存在或不属于当前用户")
         self._validate_configuration(knowledge_base)
 
-        query_vector = self.embedding_provider.embed_query(clean_query)
-        if len(query_vector) != int(knowledge_base["embedding_dimension"]):
-            raise RuntimeError(
-                "查询向量维度错误："
-                f"期望={knowledge_base['embedding_dimension']}，"
-                f"实际={len(query_vector)}"
-            )
+        if self.hybrid and self.repository.has_parent_chunks(owner_user_id, knowledge_base_id):
+            return self._retrieve_hybrid(owner_user_id, knowledge_base_id, clean_query, limit, min_score)
 
-        hits = self.vector_store.search(
-            knowledge_base_id,
-            query_vector,
-            limit=limit,
-        )
-        chunk_ids, scores = self._normalize_hits(hits, min_score)
+        chunk_ids, scores = self._search_dense(knowledge_base_id, clean_query, limit, min_score)
         if not chunk_ids:
             return []
 
@@ -300,13 +347,17 @@ def build_retrieval_context(results: Sequence[RetrievedChunk]) -> str:
 
     sections: list[str] = []
     for index, result in enumerate(results, start=1):
+        score = (
+            f"融合得分：{result.fusion_score:.4f}"
+            if result.fusion_score is not None else f"相似度：{result.score:.4f}"
+        )
         sections.append(
             "\n".join(
                 [
                     f"[资料 {index}]",
                     f"来源：{result.citation}",
-                    f"相似度：{result.score:.4f}",
-                    result.content,
+                    score,
+                    result.parent_content or result.content,
                 ]
             )
         )
