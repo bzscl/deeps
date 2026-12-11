@@ -39,8 +39,8 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   return (
     <main className="auth-page">
       <section className="auth-card">
-        <div className="auth-brand-mark">DS</div>
-        <span className="panel-kicker">DEEPSEARCH AGENTS</span>
+        <div className="auth-brand-mark" aria-hidden="true">DD</div>
+        <span className="panel-kicker">DeepDiligence</span>
         <h1>{mode === "login" ? "登录研究工作台" : "创建研究账号"}</h1>
         <p>登录后，你的对话、执行记录和研究产物会按账号持久保存。</p>
 

@@ -8,7 +8,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import uvicorn
 from fastapi import (
@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 
 from app.agent.main_agent import run_deep_agent
+from app.agent.reports import REPORTS_DIRECTORY
 from app.api.knowledge import router as knowledge_router
 from app.api.monitor import manager
 from app.core.database import db, public_user
@@ -125,6 +126,7 @@ class ConversationUpdateRequest(BaseModel):
 class RunRequest(BaseModel):
     """一次 Agent 运行的用户问题，保留较高上限以支持长文档任务。"""
     query: str = Field(min_length=1, max_length=100_000)
+    mode: Literal["research", "investment_report"] = "research"
 
 
 def _set_auth_cookie(response: Response, token: str) -> None:
@@ -296,20 +298,22 @@ def _list_files(conversation_id: str) -> list[dict[str, Any]]:
     if output_root.exists():
         for file_path in output_root.rglob("*"):
             if file_path.is_file():
-                relative = file_path.relative_to(output_root).as_posix()
-                if relative in uploaded_names:
+                relative_path = file_path.relative_to(output_root)
+                if relative_path.as_posix() in uploaded_names:
                     continue
                 stat = file_path.stat()
-                files.append(
-                    {
-                        "name": file_path.name,
-                        "type": "file",
-                        "kind": "output",
-                        "path": relative,
-                        "size": stat.st_size,
-                        "mtime": stat.st_mtime,
-                    }
-                )
+                item = {
+                    "name": file_path.name,
+                    "type": "file",
+                    "kind": "output",
+                    "path": relative_path.as_posix(),
+                    "size": stat.st_size,
+                    "mtime": stat.st_mtime,
+                }
+                parts = relative_path.parts
+                if len(parts) == 3 and parts[0] == REPORTS_DIRECTORY:
+                    item["run_id"] = parts[1]
+                files.append(item)
     files.sort(key=lambda item: item["mtime"], reverse=True)
     return files
 
@@ -402,6 +406,7 @@ async def start_run(conversation_id: str, payload: RunRequest, user: CurrentUser
             run["id"],
             history,
             user_id=user["id"],
+            investment_report=payload.mode == "investment_report",
         )
     )
     active_tasks[conversation_id] = (run["id"], task)

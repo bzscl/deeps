@@ -9,6 +9,7 @@ import type {
   KnowledgeDocument,
   KnowledgeSearchResponse,
   KnowledgeUploadResponse,
+  RunMode,
   TaskResponse,
   UploadResponse,
   User
@@ -126,11 +127,11 @@ export async function deleteConversation(conversationId: string): Promise<void> 
   });
 }
 
-export async function startTask(query: string, conversationId: string): Promise<TaskResponse> {
+export async function startTask(query: string, conversationId: string, mode: RunMode): Promise<TaskResponse> {
   // 后端先保存用户问题，再异步启动 Agent，因此这里很快返回 run_id。
   return requestJson(
     apiUrl(`/api/conversations/${encodeURIComponent(conversationId)}/runs`),
-    jsonRequest("POST", { query })
+    jsonRequest("POST", { query, mode })
   );
 }
 

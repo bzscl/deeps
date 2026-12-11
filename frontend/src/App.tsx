@@ -26,7 +26,7 @@ import {
   listConversations,
   logoutUser
 } from "./lib/api";
-import type { ConnectionState, ConversationSummary, UploadedItem, User } from "./types";
+import type { ConnectionState, ConversationSummary, RunMode, UploadedItem, User } from "./types";
 
 type WorkspaceView = "chat" | "knowledge";
 
@@ -63,6 +63,7 @@ export default function App() {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [runMode, setRunMode] = useState<RunMode>("research");
   const [stagedItems, setStagedItems] = useState<UploadedItem[]>([]);
   const [conversationLoading, setConversationLoading] = useState(false);
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("chat");
@@ -133,6 +134,7 @@ export default function App() {
       setSelectedConversationId(response.conversation.id);
       setWorkspaceView("chat");
       setQuery("");
+      setRunMode("research");
       setStagedItems([]);
     } catch (error) {
       message.error(error instanceof Error ? error.message : "新建会话失败");
@@ -169,7 +171,7 @@ export default function App() {
       const targetConversationId = await ensureConversation();
       // 清空输入框后由 Hook 提交；失败时 catch 会恢复用户原问题。
       setQuery("");
-      await session.submitTask(cleanQuery, targetConversationId);
+      await session.submitTask(cleanQuery, targetConversationId, runMode);
       message.success("任务已启动，执行过程会持久保存");
     } catch (error) {
       setQuery(cleanQuery);
@@ -206,6 +208,7 @@ export default function App() {
       setConversations([]);
       setSelectedConversationId(null);
       setWorkspaceView("chat");
+      setRunMode("research");
     }
   }
 
@@ -230,9 +233,8 @@ export default function App() {
     <div className="chat-app-shell min-h-dvh">
       <aside className="chat-sidebar" aria-label="历史会话">
         <div className="sidebar-brand">
-          <span className="panel-kicker">DEEPSEARCH</span>
-          <h1>深度研搜</h1>
-          <p>对话与执行记录已持久化</p>
+          <h1>DeepDiligence</h1>
+          <p>智能投研尽调与对话平台</p>
         </div>
 
         <nav className="sidebar-primary-nav" aria-label="工作区导航">
@@ -384,7 +386,7 @@ export default function App() {
       {workspaceView === "knowledge" ? <KnowledgeWorkspace /> : <main className="chat-main">
         <header className="chat-topbar">
           <div>
-            <span className="panel-kicker">CHAT WORKSPACE</span>
+            <span className="panel-kicker">DeepDiligence</span>
             <h2>{currentConversation?.title || "新建一条研搜对话"}</h2>
           </div>
           <div className={`run-indicator ${session.isRunning ? "run-indicator--live" : ""}`}>
@@ -400,7 +402,10 @@ export default function App() {
         <section className="chat-stream-panel" ref={streamRef}>
           <ConversationThread
             conversationId={selectedConversationId || ""}
-            onUseExample={setQuery}
+            onUseExample={(prompt, mode = "research") => {
+              setQuery(prompt);
+              setRunMode(mode);
+            }}
             turns={session.turns}
           />
         </section>
@@ -409,7 +414,9 @@ export default function App() {
           isCancelling={session.isCancelling}
           isRunning={session.isRunning}
           isUploading={session.isUploading}
+          mode={runMode}
           onCancel={() => void handleCancel()}
+          onModeChange={setRunMode}
           onNewSession={() => void handleNewConversation()}
           onQueryChange={setQuery}
           onStagedItemsChange={setStagedItems}

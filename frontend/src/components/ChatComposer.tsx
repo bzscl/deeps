@@ -4,15 +4,17 @@ import {
   SendOutlined,
   StopOutlined
 } from "@ant-design/icons";
-import { Button, Tooltip, Upload } from "antd";
+import { Button, Segmented, Tooltip, Upload } from "antd";
 import type { UploadFile } from "antd";
-import type { UploadedFileLabel, UploadedItem } from "../types";
+import type { RunMode, UploadedFileLabel, UploadedItem } from "../types";
 
 interface ChatComposerProps {
   // 组件只负责输入和附件交互，持久化及网络请求由 App/Hook 注入。
   isCancelling: boolean;
   isRunning: boolean;
   isUploading: boolean;
+  mode: RunMode;
+  onModeChange: (mode: RunMode) => void;
   onNewSession: () => void;
   onCancel: () => void;
   onQueryChange: (value: string) => void;
@@ -54,6 +56,8 @@ export function ChatComposer({
   isCancelling,
   isRunning,
   isUploading,
+  mode,
+  onModeChange,
   onCancel,
   onNewSession,
   onQueryChange,
@@ -123,7 +127,7 @@ export function ChatComposer({
               onSubmit();
             }
           }}
-          placeholder="向 DeepSearch Agents 发送任务..."
+          placeholder={mode === "investment_report" ? "输入行业、地区和研究重点…" : "向 DeepDiligence 发送任务…"}
           value={query}
         />
 
@@ -157,6 +161,17 @@ export function ChatComposer({
                 />
               </Tooltip>
             </Upload>
+            <Segmented<RunMode>
+              aria-label="任务模式"
+              disabled={isRunning}
+              onChange={onModeChange}
+              options={[
+                { label: "研搜对话", value: "research" },
+                { label: "行业投研报告", value: "investment_report" }
+              ]}
+              size="small"
+              value={mode}
+            />
           </div>
 
           <Tooltip title={isRunning ? "取消当前任务" : "发送任务"}>

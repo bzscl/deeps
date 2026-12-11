@@ -1,5 +1,6 @@
 // 前端与后端共享的核心数据结构集中放在这里，避免组件各自声明不一致的类型。
 export type ConnectionState = "connecting" | "connected" | "reconnecting" | "closed";
+export type RunMode = "research" | "investment_report";
 
 /** 当前登录用户；后端已经过滤了密码哈希等敏感字段。 */
 export interface User {
@@ -67,6 +68,7 @@ export interface OutputFile {
   type: "file" | string;
   kind: "upload" | "output";
   path: string;
+  run_id?: string;
   size: number;
   mtime: number;
 }

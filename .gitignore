@@ -10,6 +10,11 @@ app/updated
 app/data/
 # 用户上传的知识库原始文件（运行时数据，不进入代码仓库）
 /data/knowledge/
+# 保留在本地的教程资料和项目笔记
+/实战项目-深度研搜/
+/a项目总结.md
+/知识库实现.md
+/自建知识库架构设计.md
 /out-tsc
 # Only exists if Bazel was run
 /bazel-out

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -19,6 +21,7 @@ os.environ["APP_STORAGE_ROOT"] = str(Path(_temp_dir.name) / "storage")
 os.environ["FRONTEND_ORIGINS"] = "http://localhost:5173"
 
 from fastapi.testclient import TestClient  # noqa: E402
+from langchain_core.messages import AIMessage  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from app.api.server import app  # noqa: E402
@@ -97,6 +100,55 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(200, client.get("/api/auth/me").status_code)
         self.assertEqual(204, client.post("/api/auth/logout").status_code)
         self.assertEqual(401, client.get("/api/auth/me").status_code)
+
+    def test_investment_report_exports_both_formats_for_its_run(self) -> None:
+        self.register(self.client, "report")
+        created = self.client.post("/api/conversations", json={})
+        conversation_id = created.json()["conversation"]["id"]
+        url = f"/api/conversations/{conversation_id}"
+        markdown = "# 工业机器人行业投研报告\n\n## 执行摘要\n\n市场规模仍待核实。"
+        task_messages = []
+
+        async def stream(state, **_kwargs):
+            task_messages.append(state["messages"][-1]["content"])
+            reply = AIMessage(content=[{"type": "text", "text": markdown}])
+            yield {"model": {"messages": [reply]}}
+
+        def complete_task(payload):
+            started = self.client.post(f"{url}/runs", json=payload)
+            self.assertEqual(202, started.status_code, started.text)
+            run_id = started.json()["run_id"]
+            for _ in range(100):
+                detail = self.client.get(url).json()
+                turn = next(turn for turn in detail["turns"] if turn["id"] == run_id)
+                if not turn["is_running"]:
+                    self.assertEqual("completed", turn["status"], turn["result"])
+                    return run_id, turn, detail["files"]
+                time.sleep(0.05)
+            self.fail("后台任务未在测试时限内完成")
+
+        with patch("app.agent.main_agent.main_agent", SimpleNamespace(astream=stream)):
+            run_id, turn, files = complete_task(
+                {"query": "研究工业机器人市场", "mode": "investment_report"}
+            )
+            _, _, followup_files = complete_task({"query": "刚才还有哪些数据待核实？"})
+
+        self.assertIn("【行业投研报告模式】", task_messages[0])
+        self.assertNotIn("【行业投研报告模式】", task_messages[1])
+        self.assertEqual("研究工业机器人市场", turn["content"])
+        self.assertEqual(markdown, turn["result"])
+        self.assertEqual(files, followup_files)
+        self.assertEqual(2, len(files))
+        downloaded = {}
+        for file in files:
+            self.assertEqual(run_id, file["run_id"])
+            response = self.client.get(
+                f"{url}/files/download", params={"kind": "output", "path": file["path"]}
+            )
+            self.assertEqual(200, response.status_code, response.text)
+            downloaded[Path(file["name"]).suffix] = response.content
+        self.assertEqual(markdown + "\n", downloaded[".md"].decode("utf-8"))
+        self.assertTrue(downloaded[".pdf"].startswith(b"%PDF-"))
 
     def test_anonymous_access_is_rejected(self) -> None:
         anonymous = TestClient(app)

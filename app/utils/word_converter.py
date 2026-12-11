@@ -52,32 +52,33 @@ def convert_md_to_pdf(md_abs_path: Path, pdf_abs_path: Path) -> str:
         return "缺少依赖库，请安装 reportlab"
 
     try:
-        with open(md_abs_path, "r", encoding="utf-8") as f:
-            md_content = f.read()
-
-        pdf_abs_path.parent.mkdir(parents=True, exist_ok=True)
-        _register_fonts()
-
-        doc = SimpleDocTemplate(
-            str(pdf_abs_path),
-            pagesize=A4,
-            leftMargin=2 * cm,
-            rightMargin=2 * cm,
-            topMargin=2 * cm,
-            bottomMargin=2 * cm,
-            title=md_abs_path.stem,
-        )
-        styles = _build_styles()
-        story = _markdown_to_story(md_content, styles)
-        doc.build(story)
-
-        if pdf_abs_path.exists():
-            return f"成功转换: {pdf_abs_path}"
-        return f"转换完成但未生成文件: {pdf_abs_path}"
-
+        write_markdown_pdf(md_abs_path, pdf_abs_path)
     except Exception as e:
         logging.error(f"Markdown 转 PDF 失败: {e}", exc_info=True)
         return f"转换失败: {str(e)}"
+    return f"成功转换: {pdf_abs_path}"
+
+
+def write_markdown_pdf(md_path: Path, pdf_path: Path) -> None:
+    """写入 PDF，转换失败时将异常交给调用方处理。"""
+    if SimpleDocTemplate is None:
+        raise RuntimeError("缺少依赖库，请安装 reportlab")
+
+    md_content = md_path.read_text(encoding="utf-8")
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    _register_fonts()
+    doc = SimpleDocTemplate(
+        str(pdf_path),
+        pagesize=A4,
+        leftMargin=2 * cm,
+        rightMargin=2 * cm,
+        topMargin=2 * cm,
+        bottomMargin=2 * cm,
+        title=md_path.stem,
+    )
+    doc.build(_markdown_to_story(md_content, _build_styles()))
+    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        raise RuntimeError("未生成 PDF 文件")
 
 
 def _register_fonts() -> None:

@@ -17,6 +17,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agent.llm import model
 from app.agent.context_manager import prepare_agent_messages
 from app.agent.prompts import main_agent_content
+from app.agent.reports import save_investment_report
 from app.agent.subagents.database_query_agent import database_query_agent
 from app.agent.subagents.knowledge_base_agent import knowledge_base_agent
 from app.agent.subagents.network_search_agent import network_search_agent
@@ -61,6 +62,7 @@ async def run_deep_agent(
     history: list[dict[str, str]] | None = None,
     *,
     user_id: str | None = None,
+    investment_report: bool = False,
 ) -> None:
     """
     异步流式执行主智能体
@@ -129,6 +131,8 @@ async def run_deep_agent(
     3. 使用相对路径，禁止使用绝对路径
     4. 若存在上传文件，请先分析内容
     """
+    if investment_report:
+        path_instruction += "\n" + main_agent_content["investment_report_prompt"]
 
     final_result = ""
     try:
@@ -170,13 +174,15 @@ async def run_deep_agent(
                         elif last_msg.content:
                             # 保留最后一个模型文本节点，流结束后统一持久化并推送最终结果
                             final_result = (
-                                last_msg.content
-                                if isinstance(last_msg.content, str)
+                                last_msg.text
+                                if investment_report
                                 else str(last_msg.content)
                             )
 
-        if not final_result:
+        if not final_result.strip():
             raise RuntimeError("智能体执行结束，但没有生成最终回复")
+        if investment_report:
+            await save_investment_report(session_dir, run_id, final_result)
         await asyncio.to_thread(db.complete_run, run_id, final_result)
         print(f"主智能体执行结果，最终结果：{final_result[:100]}")
         monitor.report_task_result(final_result)

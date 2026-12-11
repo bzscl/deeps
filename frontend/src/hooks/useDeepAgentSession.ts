@@ -12,6 +12,7 @@ import type {
   ConnectionState,
   MonitorMessage,
   OutputFile,
+  RunMode,
   SocketMessage,
   UploadedFileLabel,
   UploadedItem
@@ -24,14 +25,13 @@ function extractString(data: Record<string, unknown>, key: string): string | nul
 }
 
 function attachOutputFiles(turns: ChatTurn[], files: OutputFile[]): ChatTurn[] {
-  // 当前产物统一挂在最新一轮回答下展示；上传附件由 FileDock 单独展示。
-  if (turns.length === 0) {
-    return turns;
-  }
   const outputFiles = files.filter((file) => file.kind === "output");
   return turns.map((turn, index) => ({
     ...turn,
-    files: index === turns.length - 1 ? outputFiles : []
+    // 投研报告按运行归档，早期未关联运行的产物沿用最新一轮的显示位置。
+    files: outputFiles.filter((file) =>
+      file.run_id ? file.run_id === turn.id : index === turns.length - 1
+    )
   }));
 }
 
@@ -265,7 +265,7 @@ export function useDeepAgentSession(
   }, [conversationId, isRunning, refreshFiles]);
 
   const submitTask = useCallback(
-    async (query: string, targetConversationId = conversationId) => {
+    async (query: string, targetConversationId = conversationId, mode: RunMode = "research") => {
       if (!targetConversationId) throw new Error("请先创建会话");
       const cleanQuery = query.trim();
       if (!cleanQuery) throw new Error("请输入研搜任务");
@@ -274,7 +274,7 @@ export function useDeepAgentSession(
       setLastError("");
       try {
         // 后端先持久化用户消息并返回 run_id，随后由 WebSocket 接收执行进度。
-        const response = await startTask(cleanQuery, targetConversationId);
+        const response = await startTask(cleanQuery, targetConversationId, mode);
         setCurrentRunId(response.run_id);
         if (targetConversationId === conversationId) {
           await loadConversation();

@@ -968,7 +968,7 @@ textarea {
   transform: translateY(-2px);
 }
 
-.example-card:last-child {
+.example-card:last-child:nth-child(odd) {
   grid-column: 1 / -1;
 }
 
@@ -1792,7 +1792,7 @@ textarea {
     grid-template-columns: 1fr;
   }
 
-  .example-card:last-child {
+  .example-card:last-child:nth-child(odd) {
     grid-column: auto;
   }
 

@@ -15,9 +15,10 @@ import {
 } from "@ant-design/icons";
 import { Button, Tooltip } from "antd";
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { getDownloadUrl } from "../lib/api";
 import { MarkdownRenderer } from "./MarkdownRenderer";
-import type { MonitorMessage, OutputFile } from "../types";
+import type { MonitorMessage, OutputFile, RunMode } from "../types";
 
 export interface ChatTurn {
   // 一条 ChatTurn 对应数据库中的一个 Run：用户问题、助手结果及其执行事件。
@@ -32,11 +33,17 @@ export interface ChatTurn {
 
 interface ConversationThreadProps {
   conversationId: string;
-  onUseExample: (prompt: string) => void;
+  onUseExample: (prompt: string, mode?: RunMode) => void;
   turns: ChatTurn[];
 }
 
-const TASK_EXAMPLES = [
+const TASK_EXAMPLES: {
+  tool: string;
+  title: string;
+  prompt: string;
+  icon: ReactNode;
+  mode?: RunMode;
+}[] = [
   // 空对话时提供可直接填入输入框的示例，不会在点击时自动发送。
   {
     tool: "网络搜索工具",
@@ -72,6 +79,14 @@ const TASK_EXAMPLES = [
     prompt:
       "请使用 Markdown 文档生成工具和 Markdown 转 PDF 工具，基于本次调研结果生成一份 Markdown 报告，并转换成 PDF 保存到当前工作目录。",
     icon: <FileMarkdownOutlined aria-hidden />,
+  },
+  {
+    tool: "行业投研模式",
+    title: "生成行业投研报告",
+    prompt:
+      "调研中国工业机器人行业，分析市场规模、产业链、主要企业和风险，并为关键数据标注来源。",
+    icon: <FileMarkdownOutlined aria-hidden />,
+    mode: "investment_report",
   },
 ];
 
@@ -342,7 +357,7 @@ function AssistantMessage({
       <div className="message-avatar">AI</div>
       <div className="message-bubble">
         <div className="message-meta">
-          <span>DeepSearch Agents</span>
+          <span>DeepDiligence</span>
           <time>{syncLabel}</time>
         </div>
 
@@ -415,7 +430,7 @@ export function ConversationThread({
               <button
                 className="example-card"
                 key={example.tool}
-                onClick={() => onUseExample(example.prompt)}
+                onClick={() => onUseExample(example.prompt, example.mode)}
                 type="button"
               >
                 <span className="example-icon">{example.icon}</span>
