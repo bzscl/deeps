@@ -15,6 +15,11 @@ app/data/
 /a项目总结.md
 /知识库实现.md
 /自建知识库架构设计.md
+# 原始题库、候选片段及全量评测结果仅保留在本地
+/eval/rag_retrieval_evaluation_dataset*.jsonl
+/eval/results/rag_hybrid_metrics_by_cohort.json
+/artifacts/rag-*/
+/docs/knowledge_base/文献/
 /out-tsc
 # Only exists if Bazel was run
 /bazel-out
