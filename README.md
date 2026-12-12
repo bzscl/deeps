@@ -147,7 +147,3 @@ uv run --no-sync python -m unittest discover -s tests
 ```
 
 Windows 下若上传测试提示找不到 `.upload-*.partial` 文件，请检查临时目录路径是否过长。可在当前 PowerShell 中用 `New-Item -ItemType Directory -Force .\tmp` 创建短路径，再运行 `$env:TMPDIR = (Resolve-Path .\tmp).Path` 后重试。
-
-## 致谢
-
-DeepDiligence 基于 [deepsearch-agents](https://github.com/didilili/deepsearch-agents) 项目扩展，围绕私有知识库、行业投研报告、会话持久化和调用追踪进行了开发。
