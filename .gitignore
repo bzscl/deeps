@@ -37,6 +37,8 @@ frontend/dist/
 frontend/.vite/
 frontend/%CACHE_DIR%/
 frontend/%STORE_DIR%/
+frontend/%GLOBAL_DIR%/
+frontend/package-manager-store/
 .pnpm-store/
 .npm-cache
 .angular/

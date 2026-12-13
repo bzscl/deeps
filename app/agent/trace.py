@@ -147,6 +147,16 @@ class ToolTraceHandler(BaseCallbackHandler):
             output = output.update
         event = "tool_error" if status == "error" else "tool_result"
         label = "工具执行失败" if status == "error" else "工具执行完成"
+        if call.name == "internet_search" and status == "success":
+            # LangChain serializes tool dictionaries when dispatching via a ToolMessage.
+            if isinstance(output, str) and len(output) < 2048:
+                try:
+                    output = json.loads(output)
+                except ValueError:
+                    pass
+            if isinstance(output, dict) and output.get("status") == "degraded":
+                status = "degraded"
+                label = "联网检索已降级"
         call.emit(
             "tool_name", event, f"{label} {call.name}",
             status=status, duration_ms=call.elapsed_ms(), output=trace_snapshot(output),

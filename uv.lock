@@ -322,6 +322,7 @@ dependencies = [
     { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "ragflow-sdk" },
+    { name = "redis" },
     { name = "reportlab" },
     { name = "requests" },
     { name = "sqlalchemy" },
@@ -353,6 +354,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.6" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ragflow-sdk", specifier = ">=0.1.0" },
+    { name = "redis", specifier = ">=6.4,<7" },
     { name = "reportlab", specifier = ">=4.0.0" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "sqlalchemy", specifier = ">=2.0.0" },
@@ -1295,6 +1297,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/59/91/19aa6011368bf55cc274304189303db73e296780e5dd1d834948030f6bbe/ragflow_sdk-0.25.2.tar.gz", hash = "sha256:e3a8eb2e81d81ab2b3a686b7322031db1a5fc06cc6da68df96875575dee9156f", size = 9445, upload-time = "2026-05-09T11:15:58.805Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/01/e1/57b0c7723cba5c4f2d330dd8c9b614ca5bb3b22102bc7a0be30b9978f738/ragflow_sdk-0.25.2-py3-none-any.whl", hash = "sha256:8ac367beea114792ac83b27ac4655ef616e5f5f9da436a1293d9c383bd3bf6f1", size = 16789, upload-time = "2026-05-09T11:15:57.646Z" },
+]
+
+[[package]]
+name = "redis"
+version = "6.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0d/d6/e8b92798a5bd67d659d51a18170e91c16ac3b59738d91894651ee255ed49/redis-6.4.0.tar.gz", hash = "sha256:b01bc7282b8444e28ec36b261df5375183bb47a07eb9c603f284e89cbc5ef010", size = 4647399, upload-time = "2025-08-07T08:10:11.441Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e8/02/89e2ed7e85db6c93dfa9e8f691c5087df4e3551ab39081a4d7c6d1f90e05/redis-6.4.0-py3-none-any.whl", hash = "sha256:f0544fa9604264e9464cdf4814e7d4830f74b165d52f2a330a760a88dd248b7f", size = 279847, upload-time = "2025-08-07T08:10:09.84Z" },
 ]
 
 [[package]]

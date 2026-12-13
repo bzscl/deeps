@@ -1,6 +1,7 @@
 """Exercise the Agent graph and real SDK retry handling without network calls."""
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -47,6 +48,63 @@ def tool_call(name, args):
 
 
 class AgentTraceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_timeout_still_completes_report_and_records_degradation(self):
+        from app.agent import main_agent
+        from app.agent.subagents.network_search_agent import network_search_agent
+        from app.tools.search_breaker import Admission
+
+        responses = iter([
+            completion(calls=[tool_call("task", {
+                "description": "Find public sources", "subagent_type": network_search_agent["name"],
+            })]),
+            completion(calls=[tool_call("internet_search", {"query": "robotics"})]),
+            completion(text="联网检索不可用"),
+            completion(text="# 机器人行业投研报告\n\n## 待核实事项\n联网检索不可用，市场规模待核实。"),
+        ])
+
+        def respond(request):
+            return httpx.Response(200, json=next(responses))
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+            database = Database(f"sqlite+pysqlite:///{(Path(tmp) / 'search.db').as_posix()}")
+            cleanup.callback(database.dispose)
+            database.initialize()
+            user = database.create_user("research", "research@example.com", "hash")
+            conversation = database.create_conversation(user["id"])
+            run = database.create_run(user["id"], conversation["id"], "robotics")
+            async with TraceAsyncHttpClient(transport=httpx.MockTransport(respond)) as client:
+                model = TracedChatModel(
+                    model="search-test", api_key="unit-test",
+                    base_url="https://trace.test/v1", http_async_client=client,
+                )
+                graph = create_deep_agent(model=model, subagents=[network_search_agent])
+                with (
+                    patch.object(main_agent, "main_agent", graph),
+                    patch.object(main_agent, "storage_root_path", Path(tmp)),
+                    patch.object(main_agent, "db", database),
+                    patch("app.api.monitor.db", database),
+                    patch.dict(os.environ, TAVILY_API_KEY="unit-test"),
+                    patch("app.tools.tavily_tool.get_search_breaker") as get_breaker,
+                    patch("app.tools.tavily_tool.TavilyClient") as tavily,
+                ):
+                    breaker = get_breaker.return_value
+                    breaker.acquire.return_value = Admission("closed", "id", 0)
+                    breaker.record.return_value = "open"
+                    tavily.return_value.__enter__.return_value.search.side_effect = TimeoutError()
+                    await main_agent.run_deep_agent(
+                        "robotics", conversation["id"], run["id"], user_id=user["id"], investment_report=True,
+                    )
+            turn = database.get_conversation_detail(user["id"], conversation["id"])["turns"][0]
+            self.assertEqual("completed", turn["status"], turn["result"])
+            report = Path(tmp) / "output" / f"conversation_{conversation['id']}" / "reports" / run["id"]
+            self.assertIn("待核实", (report / "行业投研报告.md").read_text(encoding="utf-8"))
+            self.assertTrue((report / "行业投研报告.pdf").read_bytes().startswith(b"%PDF"))
+            result, = [e["data"] for e in turn["events"] if e["event"] == "tool_result"
+                       and e["data"]["tool_name"] == "internet_search"]
+            self.assertEqual("degraded", result["status"])
+            self.assertEqual("timeout", result["output"]["reason"])
+            self.assertEqual("open", result["output"]["circuit_state"])
+
     async def test_run_history_contains_retries_and_subagent_tool_results(self):
         from app.agent import main_agent
 

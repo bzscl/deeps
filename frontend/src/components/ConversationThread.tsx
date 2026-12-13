@@ -177,6 +177,7 @@ function CallDetails({ event }: { event: MonitorMessage }) {
   const { duration_ms: duration, usage, attempt, status } = event.data;
   const metrics: string[] = [];
   if (status === "cancelled") metrics.push("已中止");
+  if (status === "degraded") metrics.push("联网检索已降级");
   if (typeof duration === "number") metrics.push(`${duration.toLocaleString()} ms`);
   if (event.event === "model_retry" && typeof attempt === "number") {
     metrics.push(`第 ${attempt} 次尝试`);

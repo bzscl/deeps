@@ -18,7 +18,8 @@ DeepDiligence 把行业报告、研究文献、公开网页和业务数据放进
 flowchart TD
     UI["React · TypeScript"] -->|"提交问题和任务模式"| API["FastAPI"]
     API --> Agent["DeepAgents / LangGraph 主智能体"]
-    Agent -->|"按需调用"| Web["公开网络 · Tavily"]
+    Agent -->|"按需调用"| Gate["联网熔断器 · Redis + Lua"]
+    Gate -->|"放行或探测"| Web["公开网络 · Tavily"]
     Agent -->|"按需调用"| SQL["业务数据 · MySQL"]
     Agent -->|"按需调用"| KB["私有知识库 · 混合检索"]
     Agent --> File["读取会话附件"]
@@ -38,6 +39,18 @@ flowchart TD
 1. **解析与分块**。知识库支持 PDF、DOCX、Markdown 和 TXT。解析器保留可提取的页码与标题路径。系统按页或章节组织父块，目标约 720 个 Token，再切出目标约 180 个 Token、重叠约 36 个 Token 的子块。纯扫描 PDF 需要先做 OCR。
 2. **并行召回**。本地嵌入服务用 `intfloat/multilingual-e5-small` 生成 384 维向量。Milvus 按语义检索子块，PostgreSQL 同时按 BM25 检索关键词，便于匹配公司简称、指标名和年份。
 3. **融合与溯源**。加权倒数排名融合（RRF）根据关键词覆盖度和查询中的标识符调整两路权重。系统按父块去重，把命中的子块扩展为父块上下文，同时保留子块对应的来源位置。
+
+### 联网检索异常时如何继续调研
+
+网络搜索助手调用 Tavily 前先向 Redis 申请放行。多个后端进程使用同一 Redis 地址和熔断键时，共享一个熔断器。[Lua 脚本](app/tools/search_breaker.lua) 在 Redis 内原子判断状态、分配探测资格和记录调用结果。Redis 只保存状态、连续失败次数、截止时间和标识符，不保存查询词、密钥或搜索结果。
+
+| 状态 | 默认行为 |
+| --- | --- |
+| Closed（关闭） | 正常调用 Tavily。成功会清零连续失败次数，连续失败 3 次后进入 Open。空结果属于成功，无效请求不计入服务故障。 |
+| Open（打开） | 30 秒内跳过外部 HTTP 请求，直接返回降级信息。 |
+| Half-open（半开） | 冷却结束后的第一个请求获得探测资格，其他请求直接降级。探测成功恢复 Closed，失败重新进入 Open。若探测进程退出，租约到期后允许下一次探测。 |
+
+搜索超时、限流或熔断时，工具返回 `status=degraded`、原因和熔断状态。提示词要求助手停止本轮联网重试，改用用户允许的已有证据，明确标注无法核实的结论。若 Redis 不可用，为避免多个实例同时绕过熔断器，系统暂时跳过联网检索。若已取得搜索结果但写入状态失败，仍将结果交给助手。可在「调用明细」中查看降级原因。
 
 ### 如何复盘一次调研
 
@@ -61,7 +74,10 @@ cd deeps
 | 配置项 | 用途 |
 | --- | --- |
 | `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`LLM_MODEL` | 填入支持工具调用的 OpenAI 兼容模型配置，模板以 DeepSeek 为例 |
-| `TAVILY_API_KEY` | 后端启动时初始化搜索客户端。仅测试本地检索可保留模板占位值，联网搜索时需填入有效密钥 |
+| `TAVILY_API_KEY` | 联网检索密钥。未填写或使用模板占位值时，联网工具直接降级 |
+| `REDIS_URL`、`REDIS_PORT` | 默认连接 `redis://127.0.0.1:56379/0`。修改 Compose 的宿主机端口时请同步更新连接地址 |
+| `TAVILY_BREAKER_KEY` | 默认 `deepdiligence:breaker:tavily`。共享额度的实例使用相同键，不同环境或独立额度使用不同键 |
+| `TAVILY_FAILURE_THRESHOLD`、`TAVILY_COOLDOWN_SECONDS`、`TAVILY_TIMEOUT_SECONDS` | 默认连续失败 3 次熔断，冷却 30 秒。Tavily 连接和读取超时各为 8 秒，探测租约为两倍超时加 2 秒 |
 | `APP_DATABASE_URL`、`POSTGRES_*`、`MYSQL_*` | 使用下方 Compose 服务时可沿用模板中的本地开发配置 |
 | `EMBEDDING_BASE_URL`、`MILVUS_URI` | 模板分别连接本机的 `8180` 和 `19530` 端口。当前私有知识库无需部署 RAGFlow |
 
@@ -74,6 +90,8 @@ docker compose --env-file .env -f docker/docker-compose.yaml up -d
 docker compose -f docker/milvus/docker-compose.yaml up -d
 docker compose -f docker/embedding/docker-compose.yaml up -d
 ```
+
+已有部署可以单独运行 `docker compose --env-file .env -f docker/docker-compose.yaml up -d --wait redis`，随后同步 Python 依赖并重启后端。
 
 按模板配置，PostgreSQL 使用端口 `55432`，MySQL 使用 `3307`。首次启动时，嵌入服务需要下载模型。请等数据库就绪后再启动后端，等 [Milvus 健康检查](http://127.0.0.1:9091/healthz) 和 [嵌入服务健康检查](http://127.0.0.1:8180/health) 通过后再上传文档。
 
@@ -145,5 +163,7 @@ pnpm dev
 ```bash
 uv run --no-sync python -m unittest discover -s tests
 ```
+
+默认跳过需要真实 Redis 的集成测试。先启动本地 Redis，在 PowerShell 中设置 `$env:TEST_REDIS_URL = "redis://127.0.0.1:56379/0"` 后再运行上面的命令。测试使用独立随机键并在结束时清理，Tavily 和模型请求均使用模拟响应。
 
 Windows 下若上传测试提示找不到 `.upload-*.partial` 文件，请检查临时目录路径是否过长。可在当前 PowerShell 中用 `New-Item -ItemType Directory -Force .\tmp` 创建短路径，再运行 `$env:TMPDIR = (Resolve-Path .\tmp).Path` 后重试。
