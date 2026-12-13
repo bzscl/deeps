@@ -15,6 +15,12 @@ app/data/
 /a项目总结.md
 /知识库实现.md
 /自建知识库架构设计.md
+# 旧教程的配图副本与仅供本地使用的行业报告
+/docs/images/deepsearch-*.jpg
+/docs/images/deepsearch-*.svg
+/docs/knowledge_base/金融行业/贝莱德BlackRock*.pdf
+/docs/knowledge_base/金融行业/长江商学院*.pdf
+/docs/knowledge_base/电商行业/全球电商行业AI应用研究*.pdf
 # 原始题库、候选片段及全量评测结果仅保留在本地
 /eval/rag_retrieval_evaluation_dataset*.jsonl
 /eval/results/rag_hybrid_metrics_by_cohort.json
