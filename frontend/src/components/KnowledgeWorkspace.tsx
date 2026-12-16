@@ -22,6 +22,7 @@ import {
   Modal,
   Popconfirm,
   Progress,
+  Segmented,
   Spin,
   Tag,
   Tooltip,
@@ -135,6 +136,7 @@ export function KnowledgeWorkspace() {
   const [baseLoading, setBaseLoading] = useState(true);
   const [documentLoading, setDocumentLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [parser, setParser] = useState<"native" | "mineru">("native");
   const [deletingBaseId, setDeletingBaseId] = useState<string | null>(null);
   const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(null);
   const [retryingDocumentId, setRetryingDocumentId] = useState<string | null>(null);
@@ -324,7 +326,7 @@ export function KnowledgeWorkspace() {
     }
     setUploading(true);
     try {
-      const response = await uploadKnowledgeDocument(selectedKnowledgeBaseId, file);
+      const response = await uploadKnowledgeDocument(selectedKnowledgeBaseId, file, parser);
       setDocuments((current) => [response.document, ...current]);
       setJobs((current) => ({ ...current, [response.job.id]: response.job }));
       setFileList([]);
@@ -340,7 +342,7 @@ export function KnowledgeWorkspace() {
     if (!selectedKnowledgeBaseId) return;
     setRetryingDocumentId(document.id);
     try {
-      const response = await retryKnowledgeDocument(selectedKnowledgeBaseId, document.id);
+      const response = await retryKnowledgeDocument(selectedKnowledgeBaseId, document.id, parser);
       setDocuments((current) => current.map((item) => item.id === document.id ? response.document : item));
       setJobs((current) => ({ ...current, [response.job.id]: response.job }));
       message.success(document.status === "ready" ? "已提交索引重建任务" : "已重新提交入库任务");
@@ -503,6 +505,19 @@ export function KnowledgeWorkspace() {
                   </div>
                   <CloudUploadOutlined className="knowledge-heading-icon" />
                 </div>
+                <div className="knowledge-parser-choice">
+                  <Segmented<"native" | "mineru">
+                    aria-label="文档解析方式"
+                    value={parser}
+                    onChange={setParser}
+                    disabled={uploading}
+                    options={[
+                      { label: "默认解析", value: "native" },
+                      { label: "MinerU", value: "mineru" },
+                    ]}
+                  />
+                  <span>用于 PDF 和 DOCX 的上传、重试及索引重建。Markdown 和 TXT 始终使用默认解析。</span>
+                </div>
                 <Upload.Dragger
                   accept=".pdf,.docx,.md,.markdown,.txt"
                   beforeUpload={() => false}
@@ -570,6 +585,7 @@ export function KnowledgeWorkspace() {
                           </div>
                           <div className="knowledge-document-meta">
                             <span>{formatBytes(document.file_size)}</span>
+                            {document.metadata_json?.parser === "mineru" && <span>MinerU</span>}
                             <span>{document.chunk_count} 块</span>
                             <span>{document.token_count} tokens</span>
                             <span>{formatDate(document.created_at)}</span>

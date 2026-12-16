@@ -36,7 +36,7 @@ flowchart TD
 
 ### 私有文档如何参与回答
 
-1. **解析与分块**。知识库支持 PDF、DOCX、Markdown 和 TXT。解析器保留可提取的页码与标题路径。系统按页或章节组织父块，目标约 720 个 Token，再切出目标约 180 个 Token、重叠约 36 个 Token 的子块。纯扫描 PDF 需要先做 OCR。
+1. **解析与分块**。知识库支持 PDF、DOCX、Markdown 和 TXT。解析器保留可提取的页码与标题路径。系统按页或章节组织父块，目标约 720 个 Token，再切出目标约 180 个 Token、重叠约 36 个 Token 的子块。扫描件与复杂图表可选用 [MinerU](#可选的-mineru-文档解析)。
 2. **并行召回**。本地嵌入服务用 `intfloat/multilingual-e5-small` 生成 384 维向量。Milvus 按语义检索子块，PostgreSQL 同时按 BM25 检索关键词，便于匹配公司简称、指标名和年份。
 3. **融合与溯源**。加权倒数排名融合（RRF）根据关键词覆盖度和查询中的标识符调整两路权重。系统按父块去重，把命中的子块扩展为父块上下文，同时保留子块对应的来源位置。
 
@@ -116,6 +116,21 @@ pnpm dev
 ```
 
 打开 [http://localhost:5173](http://localhost:5173)，注册并登录。前端默认连接 `http://localhost:8000`，自定义地址可参考 [前端环境变量模板](frontend/.env.example)。
+
+## 可选的 MinerU 文档解析
+
+在「知识库 → 上传并构建检索索引」选择 **MinerU**，再上传 PDF、DOCX 或点击已有文档的「重建检索索引」。已完成的文档会显示 MinerU 标记。解析方式只影响本次操作，现有索引不会自动重建。Markdown、TXT 和对话附件沿用原有处理方式。
+
+MinerU 在后端本机的独立 Python 环境中执行。首次使用前在项目根目录安装一次，以下为 Windows PowerShell 命令。
+
+```powershell
+uv venv --python 3.12 runtime/mineru
+uv pip install --python runtime/mineru/Scripts/python.exe "mineru==4.4.6"
+```
+
+Linux 和 macOS 将第二条命令中的解释器路径换成 `runtime/mineru/bin/python`。已有独立环境可在 `.env` 设置 `MINERU_PYTHON` 指向其 Python 解释器。默认 PDF 档位为 `MINERU_PDF_TIER=flash`，需要更复杂的版面识别时可选 `basic`、`standard` 或 `advanced`。DOCX 使用 Flash。首次 OCR 或切换档位可能需联网下载模型，单次解析超时默认 600 秒，可通过 `MINERU_TIMEOUT_SECONDS` 调整。修改配置后重启后端。
+
+解析器将表格行列转为 Markdown，提取图注、图表文字、脚注和可识别的公式，并保留 PDF 页码和章节。检索范围取决于 MinerU 实际返回的文字，无文字的图片不会仅凭文件路径入库。解析失败会在文档状态中提示，可切换解析方式重试。详见 [MinerU 本地 SDK](https://opendatalab.github.io/MinerU/usage/sdk_api/)。
 
 ## 生成第一份报告
 

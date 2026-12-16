@@ -155,6 +155,28 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(401, anonymous.get("/api/conversations").status_code)
         self.assertEqual(401, anonymous.get("/api/knowledge-bases").status_code)
 
+    def test_mineru_choice_reaches_upload_and_rebuild_jobs(self) -> None:
+        owner = TestClient(app)
+        self.register(owner, "mineru")
+        base = owner.post("/api/knowledge-bases", json={"name": "解析测试"}).json()["knowledge_base"]
+        url = f"/api/knowledge-bases/{base['id']}/documents"
+        files = {"file": ("study.pdf", b"%PDF-test", "application/pdf")}
+        with patch("app.api.knowledge._run_ingestion") as run:
+            self.assertEqual(422, owner.post(url + "?parser=other", files=files).status_code)
+            run.assert_not_called()
+            uploaded = owner.post(url + "?parser=mineru", files=files)
+            self.assertEqual(202, uploaded.status_code, uploaded.text)
+            self.assertEqual("mineru", run.call_args.args[-1])
+            doc = uploaded.json()["document"]
+            from app.api.knowledge import knowledge_repository
+            knowledge_repository.update_ingestion_job(
+                uploaded.json()["job"]["id"], "failed", 10, "parsing"
+            )
+            retry = owner.post(f"{url}/{doc['id']}/ingest?parser=mineru")
+            self.assertEqual(202, retry.status_code, retry.text)
+            self.assertEqual(2, run.call_count)
+            self.assertEqual("mineru", run.call_args.args[-1])
+
     def test_knowledge_base_upload_and_job_round_trip(self) -> None:
         owner = TestClient(app)
         stranger = TestClient(app)

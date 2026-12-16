@@ -309,6 +309,9 @@ class DocumentIngestionService:
                 )
 
             metadata = dict(document.get("metadata_json") or {})
+            # A rebuild can switch between the native and MinerU parsers.
+            for key in ("mineru_tier", "paragraph_count", "table_count", "page_count"):
+                metadata.pop(key, None)
             metadata.update(parsed_document.metadata)
             metadata.update(
                 {

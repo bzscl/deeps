@@ -220,23 +220,25 @@ export async function listKnowledgeDocuments(
 
 export async function uploadKnowledgeDocument(
   knowledgeBaseId: string,
-  file: File
+  file: File,
+  parser: "native" | "mineru" = "native"
 ): Promise<KnowledgeUploadResponse> {
   const formData = new FormData();
   formData.append("file", file);
   return requestJson(
-    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents`),
+    apiUrl(`/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?parser=${parser}`),
     { method: "POST", body: formData }
   );
 }
 
 export async function retryKnowledgeDocument(
   knowledgeBaseId: string,
-  documentId: string
+  documentId: string,
+  parser: "native" | "mineru" = "native"
 ): Promise<KnowledgeUploadResponse> {
   return requestJson(
     apiUrl(
-      `/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}/ingest`
+      `/api/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}/ingest?parser=${parser}`
     ),
     { method: "POST" }
   );

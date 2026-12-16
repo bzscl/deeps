@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
 import unicodedata
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore
+from typing import Literal
 
 import docx
 import pypdf
@@ -577,8 +583,80 @@ def _parse_txt(
     }
 
 
+ParserMode = Literal["native", "mineru"]
+_mineru_slot = BoundedSemaphore(1)
+
+
+def _run_mineru(path: Path, tier: str) -> dict:
+    root = Path(__file__).resolve().parents[2]
+    executable = root / "runtime" / "mineru" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python = Path(os.getenv("MINERU_PYTHON") or executable).expanduser()
+    if not python.is_file():
+        raise DocumentParseError("未安装本地 MinerU，请按 README 安装或选择默认解析。")
+    timeout = int(os.getenv("MINERU_TIMEOUT_SECONDS", "600"))
+    if timeout < 1:
+        raise DocumentParseError("MINERU_TIMEOUT_SECONDS 必须为正整数")
+
+    # Bound model memory per API process. Keep SDK logs and temporary files out of the index.
+    with _mineru_slot, TemporaryDirectory(prefix="mineru-") as workdir:
+        output = Path(workdir) / "result.json"
+        try:
+            subprocess.run(
+                [str(python), "-I", "-X", "utf8", str(Path(__file__).with_name("mineru_worker.py")),
+                 str(path), str(output), tier],
+                check=True, timeout=timeout, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            )
+            return json.loads(output.read_text(encoding="utf-8"))
+        except subprocess.TimeoutExpired as exc:
+            raise DocumentParseError("MinerU 解析超时，请检查模型下载或调整超时时间。") from exc
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            raise DocumentParseError("MinerU 解析失败，请检查文档、模型及后端日志。") from exc
+
+
+def _parse_mineru(path: Path) -> tuple[list[ParsedBlock], dict[str, object]]:
+    pdf = path.suffix.lower() == ".pdf"
+    tier = os.getenv("MINERU_PDF_TIER", "flash") if pdf else "flash"
+    if tier not in {"flash", "basic", "standard", "advanced"}:
+        raise DocumentParseError("不支持的 MINERU_PDF_TIER")
+    result = _run_mineru(path, tier)
+    blocks: list[ParsedBlock] = []
+    headings: list[str] = []
+    for item in result["items"]:
+        kind = item["type"]
+        # Sparse pages may consist entirely of text classified as a header.
+        if kind == "page_number":
+            continue
+        page = item["page_idx"] + 1 if pdf else None
+        block_type: BlockType = "paragraph"
+        if kind in {"image", "chart", "table", "code"}:
+            body = item.get(f"{kind}_body") or item.get("content", "")
+            parts = [*item.get(f"{kind}_caption", []), body, *item.get(f"{kind}_footnote", [])]
+            text = "\n".join(part for part in parts if part)
+            if kind == "table":
+                block_type = "table"
+        elif kind in {"list", "index"}:
+            text = "\n".join(item.get("list_items", []))
+        else:
+            text = item.get("text", "")
+        text = _normalize_text(re.sub(r"[\ud800-\udfff]", "\ufffd", text.replace("\x00", "")))
+        if not text:
+            continue
+        if kind == "text" and item.get("text_level"):
+            headings = _update_heading_path(headings, item["text_level"], text)
+            block_type = "heading"
+        blocks.append(ParsedBlock(len(blocks), text, block_type, page, tuple(headings)))
+    if not blocks:
+        raise EmptyDocumentError("MinerU 未提取到可检索文本，请检查原文或更换 PDF 解析档位。")
+    metadata: dict[str, object] = {"parser": "mineru", "mineru_tier": tier}
+    if pdf:
+        metadata["page_count"] = result["pages"]
+    return blocks, metadata
+
+
 def parse_document(
     file_path: str | Path,
+    *,
+    parser: ParserMode = "native",
 ) -> ParsedDocument:
     """
     文档解析统一入口。
@@ -603,7 +681,10 @@ def parse_document(
         )
 
     try:
-        if extension == ".pdf":
+        if parser == "mineru" and extension in {".pdf", ".docx"}:
+            blocks, metadata = _parse_mineru(path)
+
+        elif extension == ".pdf":
             blocks, metadata = _parse_pdf(path)
 
         elif extension == ".docx":

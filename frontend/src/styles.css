@@ -2356,6 +2356,16 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.knowledge-parser-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
 .knowledge-panel .ant-upload-wrapper {
   display: block;
   margin-top: 15px;

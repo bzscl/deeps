@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+
+from docx import Document
 
 from app.core.database import Database
 from app.knowledge.ingestion import (
@@ -14,6 +19,8 @@ from app.knowledge.ingestion import (
     DocumentIngestionService,
 )
 from app.knowledge.repository import KnowledgeRepository
+from app.knowledge.lexical import lexical_terms
+from app.knowledge.parser import parse_document
 
 
 class FakeEmbeddingProvider:
@@ -117,6 +124,37 @@ class KnowledgeIngestionTests(unittest.TestCase):
             vector_store=vector_store,
         )
         return service, embeddings
+
+    @unittest.skipUnless(os.getenv("TEST_MINERU") == "1", "Requires the local MinerU runtime")
+    def test_mineru_table_is_searchable_and_survives_failed_rebuild(self) -> None:
+        path = self.document_path.with_suffix(".docx")
+        doc = Document()
+        doc.add_heading("业务报告", 1)
+        table = doc.add_table(2, 2)
+        table.cell(0, 0).text = "地区"
+        table.cell(0, 1).text = "销售额"
+        table.cell(1, 0).text = "华东"
+        table.cell(1, 1).text = "867亿元"
+        doc.save(path)
+        content = path.read_bytes()
+        user, base = self.user["id"], self.knowledge_base["id"]
+        document = self.repository.create_document(
+            user, base, path.name, str(path), hashlib.sha256(content).hexdigest(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document", len(content),
+        )
+        service, embeddings = self._service(FakeMilvusStore())
+        service.parser = partial(parse_document, parser="mineru")
+        service.ingest_document(user, base, document["id"])
+        self.assertTrue(any("867亿元" in text for text in embeddings.received_texts))
+        stored = self.repository.get_document(user, base, document["id"])
+        self.assertEqual("mineru", stored["metadata_json"]["parser"])
+        with patch.dict(os.environ, MINERU_PYTHON=str(path.with_suffix(".missing"))):
+            with self.assertRaises(DocumentIngestionError):
+                service.ingest_document(user, base, document["id"])
+        hits = self.repository.search_bm25(user, base, lexical_terms("华东 867"), 5)
+        self.assertTrue(hits)
+        chunk, = self.repository.get_chunks_by_ids(user, base, [hits[0]["chunk_id"]])
+        self.assertIn("867亿元", chunk["parent_content"])
 
     def test_complete_pipeline_uses_same_chunk_ids_in_both_stores(self) -> None:
         milvus = FakeMilvusStore()

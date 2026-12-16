@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from functools import partial
 from typing import Annotated, Any
 
 from fastapi import (
@@ -28,6 +29,7 @@ from app.knowledge.ingestion import (
     DocumentIngestionService,
 )
 from app.knowledge.milvus_store import MilvusStore
+from app.knowledge.parser import ParserMode, parse_document
 from app.knowledge.repository import IngestionAlreadyActive, knowledge_repository
 from app.knowledge.retriever import KnowledgeRetriever, build_retrieval_context
 from app.knowledge.storage import (
@@ -141,11 +143,12 @@ def _run_ingestion(
     knowledge_base_id: str,
     document_id: str,
     job_id: str,
+    parser: ParserMode = "native",
 ) -> None:
     """BackgroundTask entry point; failures are persisted by the service."""
 
     try:
-        with DocumentIngestionService() as service:
+        with DocumentIngestionService(parser=partial(parse_document, parser=parser)) as service:
             service.ingest_document(
                 owner_user_id,
                 knowledge_base_id,
@@ -323,6 +326,7 @@ async def upload_document(
     background_tasks: BackgroundTasks,
     user: CurrentKnowledgeUser,
     file: UploadFile = File(...),
+    parser: ParserMode = "native",
 ):
     """Store one source file and queue its ingestion pipeline."""
 
@@ -418,6 +422,7 @@ async def upload_document(
         knowledge_base_id,
         document["id"],
         job["id"],
+        parser,
     )
     return {"document": document, "job": job}
 
@@ -467,6 +472,7 @@ async def retry_document_ingestion(
     document_id: str,
     background_tasks: BackgroundTasks,
     user: CurrentKnowledgeUser,
+    parser: ParserMode = "native",
 ):
     document = await asyncio.to_thread(
         _document_or_404, user["id"], knowledge_base_id, document_id
@@ -486,6 +492,7 @@ async def retry_document_ingestion(
         knowledge_base_id,
         document_id,
         job["id"],
+        parser,
     )
     return {"document": document, "job": job}
 
